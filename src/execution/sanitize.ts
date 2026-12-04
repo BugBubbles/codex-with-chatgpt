@@ -5,7 +5,6 @@ export const MAX_OUTPUT_LINES = 200;
 
 const HARD_REJECT: RegExp[] = [
   /-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----/,
-  /-----BEGIN OPENSSH PRIVATE KEY-----/,
   /-----BEGIN PGP PRIVATE KEY BLOCK-----/,
 ];
 

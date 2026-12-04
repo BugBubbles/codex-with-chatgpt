@@ -115,7 +115,12 @@ function packageMetadata(prefix: string): { packageCount: number; pythonVersion:
   }
 
   let pythonVersion: string | null = null;
-  for (const name of entries) {
+  // Prioritize `python-*.json` so discovery does not parse hundreds of unrelated package files.
+  const ordered = [
+    ...entries.filter((name) => name.startsWith("python-")),
+    ...entries.filter((name) => !name.startsWith("python-")),
+  ];
+  for (const name of ordered) {
     if (pythonVersion !== null) break;
     const file = path.join(metaDir, name);
     try {
@@ -179,32 +184,29 @@ export function listCondaEnvironments(): CondaEnvironmentInfo[] {
 
   for (const relative of KNOWN_HOME_ROOTS) roots.add(path.join(home, relative));
 
+  const registerCandidate = (candidate: string | undefined, addSelfAsRoot = false): void => {
+    if (!candidate) return;
+    addPrefix(prefixes, candidate);
+    const resolved = safeRealpath(candidate);
+    if (!resolved) return;
+    if (path.basename(path.dirname(resolved)) === "envs") {
+      roots.add(path.dirname(path.dirname(resolved)));
+    } else if (addSelfAsRoot) {
+      roots.add(resolved);
+    }
+  };
+
   for (const [key, value] of Object.entries(process.env)) {
     if ((key === "CONDA_PREFIX" || /^CONDA_PREFIX_\d+$/.test(key)) && value) {
-      addPrefix(prefixes, value);
-      const resolved = safeRealpath(value);
-      if (resolved && path.basename(path.dirname(resolved)) === "envs") {
-        roots.add(path.dirname(path.dirname(resolved)));
-      }
+      registerCandidate(value);
     }
   }
 
   const currentPrefix = prefixFromPythonCommand(configuredPythonCommand());
-  if (currentPrefix) {
-    prefixes.add(currentPrefix);
-    if (path.basename(path.dirname(currentPrefix)) === "envs") {
-      roots.add(path.dirname(path.dirname(currentPrefix)));
-    } else {
-      roots.add(currentPrefix);
-    }
-  }
+  registerCandidate(currentPrefix ?? undefined, true);
 
   for (const registered of readRegisteredPrefixes(home)) {
-    addPrefix(prefixes, registered);
-    const resolved = safeRealpath(registered);
-    if (resolved && path.basename(path.dirname(resolved)) === "envs") {
-      roots.add(path.dirname(path.dirname(resolved)));
-    }
+    registerCandidate(registered);
   }
 
   for (const root of roots) scanRoot(root, prefixes, basePrefixes);

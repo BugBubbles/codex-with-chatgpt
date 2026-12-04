@@ -4,7 +4,7 @@ import type { Logger } from "../logger/index.js";
 import { nullLogger } from "../logger/index.js";
 import { SERVICE_NAME } from "../version.js";
 import { findBinary } from "./detect.js";
-import type { TunnelDoctorReport, TunnelProvider, TunnelStatus } from "./provider.js";
+import type { TunnelProvider, TunnelStatus } from "./provider.js";
 import { tunnelProtocolArgs } from "./protocol.js";
 
 const QUICK_TUNNEL_URL_RE = /https:\/\/[^\s|]+/gi;
@@ -281,37 +281,12 @@ export class CloudflaredQuickTunnel implements TunnelProvider {
     this.lastError = null;
   }
 
-  async restart(localPort: number): Promise<string> {
-    await this.stop();
-    return this.start(localPort);
-  }
-
   status(): TunnelStatus {
     return {
       running: this.child !== null && this.url !== null,
       url: this.url,
       provider: this.name,
       detail: this.lastError ?? undefined,
-    };
-  }
-
-  getPublicUrl(): string | null {
-    return this.url;
-  }
-
-  async doctor(): Promise<TunnelDoctorReport> {
-    const bin = this.binary();
-    const problems: string[] = [];
-    if (!bin) problems.push("cloudflared binary not found");
-    if (bin && !this.child) problems.push("tunnel process not running");
-    if (this.child && !this.url) problems.push("tunnel running but no public URL yet");
-    return {
-      provider: this.name,
-      binaryFound: bin !== null,
-      binaryPath: bin,
-      running: this.child !== null,
-      url: this.url,
-      problems,
     };
   }
 }

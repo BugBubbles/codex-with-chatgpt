@@ -186,6 +186,19 @@ function isPathInScope(filePath: string, scope?: string): boolean {
   return filePath === scope || filePath.startsWith(scope + "/");
 }
 
+function emptyDiff(isRepo: boolean, mode: DiffMode): GitDiffResult {
+  return {
+    isRepo,
+    mode,
+    totalBytes: 0,
+    offset: 0,
+    returnedBytes: 0,
+    hasMore: false,
+    nextOffset: null,
+    diff: "",
+  };
+}
+
 export function gitDiff(
   target: GitTarget,
   opts: GitDiffOptions = {},
@@ -213,18 +226,7 @@ export function gitDiff(
     ".",
   ];
   const listResult = runGit(root, listArgs);
-  if (!listResult.ok) {
-    return {
-      isRepo: false,
-      mode,
-      totalBytes: 0,
-      offset: 0,
-      returnedBytes: 0,
-      hasMore: false,
-      nextOffset: null,
-      diff: "",
-    };
-  }
+  if (!listResult.ok) return emptyDiff(false, mode);
 
   const tokens = listResult.stdout.split("\0");
   const safePaths: string[] = [];
@@ -255,18 +257,7 @@ export function gitDiff(
     }
   }
 
-  if (safePaths.length === 0) {
-    return {
-      isRepo: true,
-      mode,
-      totalBytes: 0,
-      offset: 0,
-      returnedBytes: 0,
-      hasMore: false,
-      nextOffset: null,
-      diff: "",
-    };
-  }
+  if (safePaths.length === 0) return emptyDiff(true, mode);
 
   // 2. Fetch diffs for safe paths in bounded batches (path count + argv bytes)
   const batches = chunkSafePaths(safePaths);
@@ -285,34 +276,10 @@ export function gitDiff(
       ...pathspecs,
     ];
     const diffResult = runGit(root, diffArgs);
-    if (!diffResult.ok) {
-      // Fail closed on any batch error: never return partial silent success
-      return {
-        isRepo: false,
-        mode,
-        totalBytes: 0,
-        offset: 0,
-        returnedBytes: 0,
-        hasMore: false,
-        nextOffset: null,
-        diff: "",
-      };
-    }
+    if (!diffResult.ok) return emptyDiff(false, mode);
     if (diffResult.stdout) {
       const chunkBytes = Buffer.byteLength(diffResult.stdout, "utf8");
-      if (totalAggregateBytes + chunkBytes > MAX_AGGREGATE_DIFF_BYTES) {
-        // Fail closed on aggregate cap: do not fake a partial successful diff
-        return {
-          isRepo: false,
-          mode,
-          totalBytes: 0,
-          offset: 0,
-          returnedBytes: 0,
-          hasMore: false,
-          nextOffset: null,
-          diff: "",
-        };
-      }
+      if (totalAggregateBytes + chunkBytes > MAX_AGGREGATE_DIFF_BYTES) return emptyDiff(false, mode);
       combinedDiff += diffResult.stdout;
       totalAggregateBytes += chunkBytes;
     }

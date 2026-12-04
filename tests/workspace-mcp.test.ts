@@ -13,6 +13,7 @@ let bridge: Bridge;
 let client: Client;
 let accessToken: string;
 let stateDir: string;
+let authDir: string;
 
 function textOf(result: { content?: unknown }): string {
   const content = result.content as { type: string; text: string }[];
@@ -50,11 +51,12 @@ beforeAll(async () => {
   // an uncommitted change so git_diff has content
   write(root, "src/index.ts", "export const answer = 43; // changed\n");
 
+  authDir = makeTmpDir("auth");
   bridge = await startBridge({
     workspaceRoot: root,
     port: 0,
     persistRuntime: false,
-    authStoreFile: path.join(makeTmpDir("auth"), "store.json"),
+    authStoreFile: path.join(authDir, "store.json"),
   });
   const tokens = bridge.authStore.issueTokens({
     clientId: "it-client",
@@ -70,9 +72,14 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  await client.close();
-  await bridge.close();
-  cleanup(root);
+  try {
+    await client?.close();
+    await bridge?.close();
+  } finally {
+    cleanup(root);
+    cleanup(stateDir);
+    cleanup(authDir);
+  }
 });
 
 describe("MCP tools over Streamable HTTP", () => {

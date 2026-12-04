@@ -46,15 +46,3 @@ export function findBinary(name: string): string | null {
   }
   return null;
 }
-
-export interface TunnelBinaries {
-  cloudflared: string | null;
-  wrangler: string | null;
-}
-
-export function detectTunnelBinaries(): TunnelBinaries {
-  return {
-    cloudflared: findBinary("cloudflared"),
-    wrangler: findBinary("wrangler"),
-  };
-}
