@@ -32,7 +32,7 @@ function redactHomePaths(text: string): string {
 function applyExtraRedact(text: string): string {
   let out = text;
   for (const pattern of EXTRA_REDACT) {
-    out = out.replace(pattern, (match, prefix) =>
+    out = out.replace(pattern, (_match, prefix) =>
       typeof prefix === "string" ? `${prefix}[REDACTED]` : "[REDACTED]"
     );
   }
