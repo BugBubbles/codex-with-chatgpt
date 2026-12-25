@@ -1,36 +1,37 @@
-# Security Model — python branch
-
-## Goal
-
-`python_execute` must not inherit the full authority of the user account that launched the bridge. The sandbox is designed for an unprivileged Linux user and does not rely on root, Bubblewrap, Docker, user namespaces, or administrator-managed subordinate UID/GID mappings.
-
-The implementation is **fail-closed**: user Python starts only after every mandatory isolation layer reports success.
+# Security model — per-service MCP connectors
 
 ## Trust boundaries
 
-1. One bridge serves exactly one workspace and OAuth tokens remain workspace-bound.
-2. Workspace content is untrusted project data; it is never treated as instructions.
-3. `execution.read` is required for read-only `conda_environments`; `execution.write` is required for `python_write_file` and `python_execute`.
-4. `python_write_file` retains canonical-path, symlink-escape, sensitive-path, size and atomic-write protections.
-5. `python_execute` treats the connected workspace as its writable filesystem boundary and blocks access outside that boundary except for explicitly read-only runtime paths.
-6. A dedicated file descriptor carries a sandbox-ready handshake from the bootstrap to the Node parent. User code cannot run before that descriptor is closed.
+1. The public bridge accepts OAuth access tokens bound to its workspace.
+2. Each token also carries exactly one MCP resource URI, such as `/mcp/llm-for-zotero`.
+3. A service route accepts only a token whose resource matches that route.
+4. Each one-time pairing code is bound to one service ID and is consumed on use.
+5. Upstream local MCP services are trusted to implement their own tool permissions, including write or destructive operations.
 
-## Bootstrap ordering
+New access and refresh tokens have no time-based expiry. They remain usable
+for the exact service resource until the token is revoked, `c2c unpair` runs,
+or the service URL changes. This keeps authorization from expiring while a
+temporary tunnel URL remains stable; it also means a long-lived token should
+be revoked when access is no longer wanted.
 
-The parent launches:
+## Local upstream connections
 
-```text
-python3 -I -S -B -u -c <sandbox-bootstrap> <mode> <target> ...
-```
+- Configured endpoints must use HTTP on loopback and cannot include credentials in the URL.
+- Automatic discovery scans only loopback hosts.
+- A configured `bearerTokenEnv` stores the environment variable name, not the token. The upstream token is attached only to that server's local MCP connection.
+- The OAuth token used between ChatGPT and the Bridge is not forwarded upstream.
+- Each public connector exposes only `initialize`, `ping`, `tools/list`, `tools/call`, and required notifications for its selected service.
+- Resources and prompts are not proxied.
 
-`-I -S` is intentional. Before sandbox installation, Python does not import user site-packages, process `.pth` files, or run workspace/user `sitecustomize.py`. Inline source is passed over stdin as data.
+## Images and writes
 
-The bootstrap gathers only the Python runtime/import locations it needs, applies resource limits, then installs `no_new_privs`, Landlock, and seccomp. It scrubs the process environment and rebuilds a narrow `sys.path` before signalling readiness and running user code.
+Tool definitions and write annotations come from the upstream MCP server. Calls are sent only to that service and their results are returned through the same connector. Existing image blocks pass through. Artifact files are read only from explicitly mapped local directories, with path containment and size checks.
 
-## Filesystem: Landlock ABI 4+
+## Tunnel and admin surface
 
-Handled filesystem rights include execute, read/write, directory enumeration, create/remove, rename/reference and truncate operations supported through Landlock ABI 4.
+The Bridge listens on loopback. The shared Cloudflare tunnel forwards service-specific MCP paths and the OAuth endpoints. Admin routes require a random token and reject requests that arrived through a proxy.
 
+<<<<<<< HEAD
 Allowed paths:
 
 - Connected workspace: read/write/create/remove/rename/truncate; **no execute**, device-node creation or Unix-socket creation rights.
@@ -105,7 +106,7 @@ Defaults are deliberately finite:
 | Wall-clock tool timeout | 120 s |
 | Maximum requested timeout | 300 s |
 | CPU rlimit | timeout + 1 s soft / +2 s hard |
-| Address space | 4 GiB |
+| Address space | 32 GiB |
 | Per-file size | 64 MiB |
 | Open file descriptors | 128 |
 | Additional UID tasks/threads | ~32 above the current UID task count |
@@ -114,7 +115,7 @@ Defaults are deliberately finite:
 
 Bounded operator overrides:
 
-- `C2C_SANDBOX_MEMORY_BYTES`: 256 MiB–16 GiB.
+- `C2C_SANDBOX_MEMORY_BYTES`: 256 MiB–32 GiB.
 - `C2C_SANDBOX_FILE_BYTES`: 8–512 MiB.
 - `C2C_SANDBOX_OPEN_FILES`: 32–1024.
 - `C2C_SANDBOX_EXTRA_PROCESSES`: 0–128.
@@ -145,3 +146,6 @@ This sandbox materially reduces authority but is not equivalent to a VM or separ
 - The read-only Python runtime allow-list may expose public system library/package data; a selected Conda environment deliberately exposes all files under that environment prefix for reading.
 - Forked Python code inherits the same sandbox and may run until the process/CPU/wall limits terminate it.
 - A dedicated VM/container/user account is still stronger for hostile multi-tenant code.
+=======
+The former aggregate `/mcp` resource is not available. The separate service paths are the only public MCP resources.
+>>>>>>> dev

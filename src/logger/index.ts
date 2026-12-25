@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { ensureDir, getStateDir } from "../config/paths.js";
+import { stateSubdir } from "../config/paths.js";
 
 export type LogLevel = "debug" | "info" | "warn" | "error";
 const LEVELS: Record<LogLevel, number> = { debug: 10, info: 20, warn: 30, error: 40 };
@@ -41,8 +41,7 @@ export class Logger {
     this.level = LEVELS[opts.level ?? (process.env.C2C_LOG_LEVEL as LogLevel) ?? "info"] ?? LEVELS.info;
     this.useConsole = opts.console ?? false;
     if (opts.file === undefined) {
-      const dir = ensureDir(path.join(getStateDir(), "logs"));
-      this.file = path.join(dir, `${this.name}.log`);
+      this.file = path.join(stateSubdir("logs"), `${this.name}.log`);
     } else {
       this.file = opts.file;
     }

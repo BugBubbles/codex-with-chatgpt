@@ -8,7 +8,7 @@ import { findBridgeObservation, findLiveBridge, type RuntimeState } from "../bri
 import { adminFetch, ensureBridge, stopBridge } from "../process/daemon.js";
 import { Workspace } from "../workspace/manager.js";
 import { AuthStore } from "../auth/store.js";
-import { detectTunnelBinaries } from "../tunnel/detect.js";
+import { findBinary } from "../tunnel/detect.js";
 import {
   chooseQuickTunnel,
   hasCloudflaredCert,
@@ -34,11 +34,14 @@ import {
   CHATGPT_PLUGINS_URL,
   connectorAction,
   connectorNameFor,
+  connectorNameForServer,
+  mcpUrlForServer,
   mcpUrlFromPublic,
   normalizePublicUrl,
   readLastEndpoint,
   reclaimUserMessage,
   writeLastEndpoint,
+  type ConnectorEndpoint,
   type LastEndpoint,
 } from "../config/endpoint.js";
 import { PRODUCT_NAME, VERSION } from "../version.js";
@@ -56,6 +59,7 @@ import {
 } from "../session/state.js";
 import { appendExecutionRecord } from "../execution/records.js";
 import { saveExecutionOutput } from "../execution/output.js";
+import type { LocalMcpSummary } from "../mcp/local-registry.js";
 
 const program = new Command();
 
@@ -71,9 +75,7 @@ function resolveWorkspace(option?: string): string {
 
 function parseInteger(value: string): number {
   const normalized = value.trim();
-  if (!/^-?\d+$/.test(normalized)) {
-    throw new InvalidArgumentError("must be an integer");
-  }
+  if (!/^-?\d+$/.test(normalized)) throw new InvalidArgumentError("must be an integer");
   const parsed = Number(normalized);
   if (!Number.isSafeInteger(parsed)) throw new InvalidArgumentError("must be a safe integer");
   return parsed;
@@ -89,9 +91,7 @@ function parseChangedFiles(value: string): string[] | number {
   const normalized = value.trim();
   if (/^-?\d+$/.test(normalized)) {
     const count = parseInteger(normalized);
-    if (count < 0) {
-      throw new InvalidArgumentError("changed-files count must be a non-negative safe integer");
-    }
+    if (count < 0) throw new InvalidArgumentError("changed-files count must be a non-negative safe integer");
     return count;
   }
   return value.split(",").map((file) => file.trim()).filter(Boolean);
@@ -111,29 +111,41 @@ function readCappedUtf8(filePath: string, maxBytes: number): string {
   }
 }
 
-function persistWorkspaceEndpoint(opts: {
+function connectorEndpoints(servers: LocalMcpSummary["servers"], baseUrl: string): ConnectorEndpoint[] {
+  return servers.map((server) => ({
+    id: server.id,
+    name: server.name,
+    connectorName: connectorNameForServer(server.name),
+    mcpUrl: mcpUrlForServer(baseUrl, server.id)!,
+  }));
+}
+
+function persistEndpoints(opts: {
   workspaceId: string;
   workspaceName: string;
   port: number;
-  publicUrl: string | null;
-  mcpUrl: string;
+  publicUrl: string;
+  servers: LocalMcpSummary["servers"];
   previous?: LastEndpoint | null;
-}): string {
+}): { mcpUrl: string; connectorName: string; connectors: ConnectorEndpoint[] } {
   const previous = opts.previous ?? readLastEndpoint(opts.workspaceId);
+  const mcpUrl = mcpUrlFromPublic(opts.publicUrl)!;
   const connectorName = connectorNameFor({
     workspaceName: opts.workspaceName,
     workspaceId: opts.workspaceId,
     previousName: previous?.connectorName,
     hadEndpointBefore: Boolean(previous),
   });
+  const connectors = connectorEndpoints(opts.servers, opts.publicUrl);
   writeLastEndpoint({
     workspaceId: opts.workspaceId,
     port: opts.port,
     publicUrl: opts.publicUrl,
-    mcpUrl: opts.mcpUrl,
+    mcpUrl,
     connectorName,
+    connectors,
   });
-  return connectorName;
+  return { mcpUrl, connectorName, connectors };
 }
 
 function tunnelChoicePayload(workspace: Workspace, zoneHint?: string): Record<string, unknown> {
@@ -158,8 +170,7 @@ function trySandboxAllow():
   | { ok: true; added: boolean; alreadyAllowed: boolean; stateDir: string; configPath: string }
   | { ok: false; added: false; alreadyAllowed: false; error: string } {
   try {
-    const result = ensureSandboxAllowlist();
-    return { ok: true, ...result };
+    return { ok: true, ...ensureSandboxAllowlist() };
   } catch (error) {
     return { ok: false, added: false, alreadyAllowed: false, error: (error as Error).message };
   }
@@ -174,6 +185,8 @@ interface TunnelStartResponse {
 interface PairingResponse {
   code: string;
   expiresAt: number;
+  serverId?: string;
+  serverName?: string;
 }
 
 interface AdminInfo {
@@ -185,6 +198,7 @@ interface AdminInfo {
   tunnel: { running: boolean; url: string | null; provider: string };
   tokenCount: number;
   pairingActive: boolean;
+  localMcp: LocalMcpSummary;
   pid: number;
   startedAt: string;
 }
@@ -192,13 +206,12 @@ interface AdminInfo {
 async function ensureBridgeAndTunnel(
   workspaceRoot: string,
   opts: { tunnel: boolean }
-): Promise<{ runtime: RuntimeState; info: AdminInfo; mcpUrl: string | null }> {
+): Promise<{ runtime: RuntimeState; info: AdminInfo; publicUrl: string | null }> {
   const { runtime } = await ensureBridge(workspaceRoot);
   let info = await adminFetch<AdminInfo>(runtime, "GET", "/admin/info");
-  let mcpUrl: string | null = info.publicUrl ? `${info.publicUrl}/mcp` : null;
+  let publicUrl: string | null = info.publicUrl;
   if (opts.tunnel && !info.publicUrl) {
-    const binaries = detectTunnelBinaries();
-    if (!binaries.cloudflared) {
+    if (!findBinary("cloudflared")) {
       throw new Error(
         "NEED_CLOUDFLARED: cloudflared is not installed. Install it first (macOS: brew install cloudflared)."
       );
@@ -206,9 +219,9 @@ async function ensureBridgeAndTunnel(
     const result = await adminFetch<TunnelStartResponse>(runtime, "POST", "/admin/tunnel/start", 90_000);
     if (!result.url) throw new Error(result.message ?? "Tunnel start failed");
     info = await adminFetch<AdminInfo>(runtime, "GET", "/admin/info");
-    mcpUrl = `${result.url}/mcp`;
+    publicUrl = result.url;
   }
-  return { runtime, info, mcpUrl };
+  return { runtime, info, publicUrl };
 }
 
 program
@@ -229,12 +242,14 @@ program
   .description("Run the bridge in the foreground (internal)")
   .requiredOption("--workspace <path>")
   .option("--port <port>", "preferred port")
-  .action(async (opts: { workspace: string; port?: string }) => {
+  .option("--tunnel", "establish and maintain the public tunnel", false)
+  .action(async (opts: { workspace: string; port?: string; tunnel: boolean }) => {
     const logger = new Logger({ name: "bridge", console: true });
     const bridge = await startBridge({
       workspaceRoot: resolveWorkspace(opts.workspace),
       port: opts.port ? parseInt(opts.port, 10) : undefined,
       logger,
+      startTunnel: opts.tunnel,
     });
     const shutdown = (): void => {
       void bridge.close().then(() => process.exit(0));
@@ -255,23 +270,43 @@ program
   .action(async (opts: { workspace?: string; tunnel: boolean; json: boolean }) => {
     const root = resolveWorkspace(opts.workspace);
     try {
-      const { runtime, info, mcpUrl } = await ensureBridgeAndTunnel(root, { tunnel: opts.tunnel });
-      const connectorName = mcpUrl
-        ? persistWorkspaceEndpoint({
+      const { runtime, info, publicUrl } = await ensureBridgeAndTunnel(root, { tunnel: opts.tunnel });
+      const baseUrl = publicUrl ?? `http://127.0.0.1:${runtime.port}`;
+      const previous = readLastEndpoint(info.workspaceId);
+      const saved = publicUrl
+        ? persistEndpoints({
             workspaceId: info.workspaceId,
             workspaceName: info.workspaceName,
             port: runtime.port,
-            publicUrl: info.publicUrl,
-            mcpUrl,
+            publicUrl,
+            servers: info.localMcp.servers,
+            previous,
           })
-        : readLastEndpoint(info.workspaceId)?.connectorName;
+        : {
+            mcpUrl: null,
+            connectorName: previous?.connectorName,
+            connectors: connectorEndpoints(info.localMcp.servers, baseUrl),
+          };
       if (opts.json) {
-        say(JSON.stringify({ ok: true, port: runtime.port, workspaceId: info.workspaceId, mcpUrl, connectorName }));
+        say(JSON.stringify({
+          ok: true,
+          port: runtime.port,
+          workspaceId: info.workspaceId,
+          publicUrl,
+          mcpUrl: saved.mcpUrl,
+          connectorName: saved.connectorName,
+          connectors: saved.connectors,
+        }));
         return;
       }
       check(`当前项目已识别（${info.workspaceName}）`);
-      check("Workspace Bridge 已启动");
-      if (mcpUrl) check("安全连接已建立");
+      check("Bridge 已启动");
+      if (info.localMcp.serverCount > 0) {
+        check(`本地 MCP：恢复 ${info.localMcp.serverCount} 个服务 / ${info.localMcp.toolCount} 个工具`);
+      }
+      if (publicUrl) check("安全连接已建立");
+      say(`Workspace 插件：${saved.mcpUrl ?? `${baseUrl}/mcp`}`);
+      for (const connector of saved.connectors) say(`${connector.connectorName}：${connector.mcpUrl}`);
     } catch (error) {
       handleCliError(error, opts.json);
     }
@@ -281,11 +316,12 @@ program
 
 program
   .command("setup")
-  .description("First-time setup: bridge + secure connection + pairing code")
+  .description("Set up workspace + local MCP connectors, secure tunnel, and pairing code")
   .option("-w, --workspace <path>")
   .option("--no-tunnel", "local-only setup (development)")
+  .option("--scan", "also scan local ports for new MCP services", false)
   .option("--json", "machine-readable output", false)
-  .action(async (opts: { workspace?: string; tunnel: boolean; json: boolean }) => {
+  .action(async (opts: { workspace?: string; tunnel: boolean; json: boolean; scan: boolean }) => {
     const root = resolveWorkspace(opts.workspace);
     try {
       if (!opts.json) {
@@ -295,21 +331,34 @@ program
         say("");
       }
       const sandbox = trySandboxAllow();
-      const { runtime, info, mcpUrl } = await ensureBridgeAndTunnel(root, { tunnel: opts.tunnel });
-      const connectorName = mcpUrl
-        ? persistWorkspaceEndpoint({
+      const { runtime, info, publicUrl } = await ensureBridgeAndTunnel(root, { tunnel: opts.tunnel });
+      const localMcp = await adminFetch<LocalMcpSummary>(
+        runtime,
+        "POST",
+        `/admin/local-mcp/discover${opts.scan ? "?scan=true" : ""}`,
+        120_000
+      );
+      const previous = readLastEndpoint(info.workspaceId);
+      const baseUrl = publicUrl ?? `http://127.0.0.1:${runtime.port}`;
+      const saved = publicUrl
+        ? persistEndpoints({
             workspaceId: info.workspaceId,
             workspaceName: info.workspaceName,
             port: runtime.port,
-            publicUrl: info.publicUrl,
-            mcpUrl,
+            publicUrl,
+            servers: localMcp.servers,
+            previous,
           })
-        : connectorNameFor({
-            workspaceName: info.workspaceName,
-            workspaceId: info.workspaceId,
-            previousName: readLastEndpoint(info.workspaceId)?.connectorName,
-            hadEndpointBefore: Boolean(readLastEndpoint(info.workspaceId)),
-          });
+        : {
+            mcpUrl: `${baseUrl}/mcp`,
+            connectorName: connectorNameFor({
+              workspaceName: info.workspaceName,
+              workspaceId: info.workspaceId,
+              previousName: previous?.connectorName,
+              hadEndpointBefore: Boolean(previous),
+            }),
+            connectors: connectorEndpoints(localMcp.servers, baseUrl),
+          };
       const pairingResult = await adminFetch<PairingResponse>(runtime, "POST", "/admin/pairing");
       const tunnelState = readTunnelState(info.workspaceId);
       if (opts.json) {
@@ -318,11 +367,14 @@ program
             ok: true,
             workspaceId: info.workspaceId,
             workspaceName: info.workspaceName,
-            connectorName,
-            mcpUrl: mcpUrl ?? `http://127.0.0.1:${runtime.port}/mcp`,
-            local: mcpUrl === null,
+            publicUrl,
+            connectorName: saved.connectorName,
+            mcpUrl: saved.mcpUrl,
+            local: publicUrl === null,
             pairingCode: pairingResult.code,
             pairingExpiresAt: pairingResult.expiresAt,
+            connectors: saved.connectors,
+            localMcp,
             sandbox,
             tunnel: {
               mode: isNamedTunnelReady(tunnelState) ? "named" : "quick",
@@ -334,14 +386,23 @@ program
         return;
       }
       check(`当前项目已识别（${info.workspaceName}）`);
-      check("Workspace Bridge 已启动");
-      if (mcpUrl) check("安全连接已建立");
+      check("Bridge 已启动");
+      if (localMcp.serverCount > 0) {
+        check(`本地 MCP：发现 ${localMcp.serverCount} 个服务 / ${localMcp.toolCount} 个工具`);
+      }
+      if (publicUrl) check("安全连接已建立");
       say("");
-      say(`连接地址：${mcpUrl ?? `http://127.0.0.1:${runtime.port}/mcp`}`);
+      say(`Workspace 插件（${saved.connectorName}）：${saved.mcpUrl}`);
       say(`配对码：${pairingResult.code}（${Math.round((pairingResult.expiresAt - Date.now()) / 60000)} 分钟内有效）`);
+      for (const connector of saved.connectors) {
+        say(`本地 MCP 插件（${connector.connectorName}）：${connector.mcpUrl}`);
+      }
       say("");
-      say("下一步：在 ChatGPT 的连接器设置中添加以上地址（OAuth），并在授权页输入配对码。");
-      say("如果你在使用 Codex Skill，这一步会自动完成。");
+      if (saved.connectors.length > 0) {
+        say("下一步：添加以上 OAuth 插件；本地 MCP 插件授权时运行 `c2c pair --server <id>` 生成专属配对码。");
+      } else {
+        say("下一步：在 ChatGPT 的连接器设置中添加以上地址（OAuth），并在授权页输入配对码。");
+      }
     } catch (error) {
       handleCliError(error, opts.json);
     }
@@ -369,9 +430,14 @@ program
     await stopBridge(root);
     await new Promise((resolve) => setTimeout(resolve, 500));
     try {
-      const { info, mcpUrl } = await ensureBridgeAndTunnel(root, { tunnel: opts.tunnel });
+      const { info, publicUrl } = await ensureBridgeAndTunnel(root, { tunnel: opts.tunnel });
+      const baseUrl = publicUrl ?? `http://127.0.0.1:${info.port}`;
       check(`Bridge 已重启（${info.workspaceName}）`);
-      if (mcpUrl) check(`安全连接已建立`);
+      if (publicUrl) check("安全连接已建立");
+      say(`Workspace 插件：${baseUrl}/mcp`);
+      for (const connector of connectorEndpoints(info.localMcp.servers, baseUrl)) {
+        say(`${connector.connectorName}：${connector.mcpUrl}`);
+      }
     } catch (error) {
       handleCliError(error, false);
     }
@@ -401,8 +467,7 @@ program
       else say("Bridge 未运行。使用 `c2c start` 启动。");
       return;
     }
-    const runtime = observation.runtime;
-    const info = await adminFetch<AdminInfo>(runtime, "GET", "/admin/info");
+    const info = await adminFetch<AdminInfo>(observation.runtime, "GET", "/admin/info");
     if (opts.json) {
       say(JSON.stringify({ ok: true, running: true, ...info }));
       return;
@@ -411,12 +476,35 @@ program
     say("");
     check(`Workspace：${info.workspaceName}`);
     check(`Bridge：运行中（端口 ${info.port}）`);
-    if (info.tunnel.running && info.tunnel.url) check(`安全连接：${info.tunnel.url}/mcp`);
+    const publicUrl = info.publicUrl ?? info.tunnel.url;
+    if (publicUrl) check(`安全连接：${publicUrl}/mcp`);
     else say("· 安全连接：未启用（本地模式）");
+    if (info.localMcp.serverCount > 0) {
+      say(`· 本地 MCP：${info.localMcp.serverCount} 个服务 / ${info.localMcp.toolCount} 个工具`);
+      const baseUrl = publicUrl ?? `http://127.0.0.1:${info.port}`;
+      for (const connector of connectorEndpoints(info.localMcp.servers, baseUrl)) {
+        say(`· ${connector.connectorName}：${connector.mcpUrl}`);
+      }
+    }
     say(`· 已授权连接：${info.tokenCount > 0 ? "是" : "否"}`);
   });
 
 // ---------------------------------------------------------------- doctor
+
+type ConnectorRepair = Omit<ConnectorEndpoint, "mcpUrl"> & {
+  connectorAction: "none" | "create" | "update";
+  mcpUrl: string | null;
+  previousMcpUrl: string | null;
+};
+
+function markConnectorsForUpdate(previous: ConnectorEndpoint[]): ConnectorRepair[] {
+  return previous.map((connector) => ({
+    ...connector,
+    connectorAction: "update",
+    mcpUrl: null,
+    previousMcpUrl: connector.mcpUrl,
+  }));
+}
 
 program
   .command("doctor")
@@ -433,21 +521,19 @@ program
     const nodeMajor = parseInt(process.versions.node.split(".")[0], 10);
     report.node = { ok: nodeMajor >= 20, detail: `v${process.versions.node}` };
 
-    // Codex sandbox writable_roots (so later chats do not need elevation)
+    // Codex sandbox writable_roots
     if (opts.fix) {
       const sandbox = trySandboxAllow();
-      if (sandbox.ok) {
-        report.sandbox = { ok: true, detail: sandbox.alreadyAllowed ? "已在白名单" : "已写入白名单" };
-        if (sandbox.added) results.push("已将本地设置目录加入 Codex 沙箱白名单");
-      } else {
-        report.sandbox = { ok: false, detail: sandbox.error };
-      }
+      report.sandbox = sandbox.ok
+        ? { ok: true, detail: sandbox.alreadyAllowed ? "已在白名单" : "已写入白名单" }
+        : { ok: false, detail: sandbox.error };
+      if (sandbox.ok && sandbox.added) results.push("已将本地设置目录加入 Codex 沙箱白名单");
     } else {
       try {
         const configPath = getCodexConfigPath();
         const allowed =
           fs.existsSync(configPath) && isStateDirAllowlisted(fs.readFileSync(configPath, "utf8"), getStateDir());
-        report.sandbox = allowed ? { ok: true, detail: "已在白名单" } : { ok: false, detail: "未在白名单" };
+        report.sandbox = { ok: allowed, detail: allowed ? "已在白名单" : "未在白名单" };
       } catch (error) {
         report.sandbox = { ok: false, detail: (error as Error).message };
       }
@@ -480,30 +566,44 @@ program
           report.bridge = { ok: false, detail: (error as Error).message };
         }
       }
-      if (runtime) report.bridge = { ok: true, detail: `端口 ${runtime.port}` };
-      else report.bridge = report.bridge ?? { ok: false, detail: "未运行" };
+      report.bridge = runtime ? { ok: true, detail: `端口 ${runtime.port}` } : (report.bridge ?? { ok: false, detail: "未运行" });
     }
 
-    // MCP local reachability (401 without token means MCP + auth both work)
+    // MCP + OAuth check (workspace /mcp + upstream local MCP health when configured)
+    let info: AdminInfo | null = null;
     if (runtime) {
       try {
-        const response = await fetch(`http://127.0.0.1:${runtime.port}/mcp`, {
+        info = await adminFetch<AdminInfo>(runtime, "GET", "/admin/info");
+        const wsProbe = await fetch(`http://127.0.0.1:${runtime.port}/mcp`, {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ jsonrpc: "2.0", method: "ping", id: 1 }),
         });
-        report.mcp = { ok: response.status === 401, detail: `未授权请求返回 ${response.status}` };
-        report.oauth = { ok: response.status === 401 };
+        await wsProbe.body?.cancel();
+        const oauthOk = wsProbe.status === 401;
+        report.oauth = { ok: oauthOk };
+
+        if (info.localMcp.serverCount > 0) {
+          const health = await adminFetch<LocalMcpSummary>(runtime, "POST", "/admin/local-mcp/health");
+          const unavailable = health.servers.filter((server) => !server.connected);
+          report.mcp = {
+            ok: oauthOk && unavailable.length === 0,
+            detail: unavailable.length
+              ? `上游不可用：${unavailable.map((server) => server.id).join(", ")}`
+              : `Workspace + ${health.serverCount} 个上游 MCP 协议检查通过`,
+          };
+        } else {
+          report.mcp = { ok: oauthOk, detail: `未授权请求返回 ${wsProbe.status}` };
+        }
       } catch (error) {
         report.mcp = { ok: false, detail: (error as Error).message };
       }
     }
 
-    // Tunnel + remote reachability. If this workspace once had a public URL,
-    // a full quit reclaims it — restore a tunnel and tell the Skill to update
-    // the existing ChatGPT connector (never treat that as "local mode").
+    // Tunnel + connector repair state (workspace + per-service local MCP connectors)
     const lastEndpoint = workspace ? readLastEndpoint(workspace.id) : null;
-    const connectorName = workspace
+    const previousConnectors = lastEndpoint?.connectors ?? [];
+    const workspaceConnectorName = workspace
       ? connectorNameFor({
           workspaceName: workspace.name,
           workspaceId: workspace.id,
@@ -513,37 +613,16 @@ program
       : "Codex with ChatGPT";
     const tunnelState = workspace ? readTunnelState(workspace.id) : null;
     const namedReady = tunnelState ? isNamedTunnelReady(tunnelState) : false;
+
     let namedRepair: { needed: boolean; userMessage?: string } = { needed: false };
-    let chatgptRepair: {
-      needed: boolean;
-      reason?: string;
-      connectorAction: "none" | "create" | "update";
-      connectorName: string;
-      userMessage?: string;
-      mcpUrl: string | null;
-      previousMcpUrl: string | null;
-      pairingCode?: string;
-      pairingExpiresAt?: number;
-      pages: {
-        developerMode: string;
-        plugins: string;
-        createConnector: string;
-      };
-    } = {
-      needed: false,
-      connectorAction: "none",
-      connectorName,
-      mcpUrl: lastEndpoint?.mcpUrl ?? null,
-      previousMcpUrl: lastEndpoint?.mcpUrl ?? null,
-      pages: {
-        developerMode: CHATGPT_DEVELOPER_MODE_URL,
-        plugins: CHATGPT_PLUGINS_URL,
-        createConnector: CHATGPT_CREATE_CONNECTOR_URL,
-      },
-    };
+    let workspaceAction: "none" | "create" | "update" = "none";
+    let workspaceMcpUrl: string | null = lastEndpoint?.mcpUrl ?? null;
+    let boundConnectorName = workspaceConnectorName;
+    let connectorRepairs: ConnectorRepair[] = [];
+    let staleConnectors: ConnectorEndpoint[] = [];
 
     if (runtime) {
-      let info = await adminFetch<AdminInfo>(runtime, "GET", "/admin/info");
+      info ??= await adminFetch<AdminInfo>(runtime, "GET", "/admin/info");
       if (namedReady && opts.fix && info.tunnel.provider !== "cloudflare-named") {
         await stopBridge(root);
         await new Promise((resolve) => setTimeout(resolve, 400));
@@ -562,6 +641,7 @@ program
         try {
           const response = await fetch(`${currentUrl}/health`, { signal: AbortSignal.timeout(8000) });
           healthy = response.ok;
+          await response.body?.cancel();
         } catch {
           healthy = false;
         }
@@ -569,8 +649,7 @@ program
 
       if ((!currentUrl || !healthy) && opts.fix && (expectedPublic || info.tunnel.running)) {
         try {
-          const binaries = detectTunnelBinaries();
-          if (!binaries.cloudflared) {
+          if (!findBinary("cloudflared")) {
             report.tunnel = { ok: false, detail: "NEED_CLOUDFLARED" };
           } else {
             const started = await adminFetch<TunnelStartResponse>(runtime, "POST", "/admin/tunnel/start", 90_000);
@@ -591,45 +670,45 @@ program
 
       if (currentUrl && healthy) {
         report.tunnel = { ok: true, detail: currentUrl };
-        const nextMcp = mcpUrlFromPublic(currentUrl);
-        const action = connectorAction(lastEndpoint?.mcpUrl, nextMcp);
-        const boundName = nextMcp
-          ? persistWorkspaceEndpoint({
+        const saved = workspace
+          ? persistEndpoints({
               workspaceId: info.workspaceId,
               workspaceName: info.workspaceName,
               port: runtime.port,
               publicUrl: currentUrl,
-              mcpUrl: nextMcp,
+              servers: info.localMcp.servers,
               previous: lastEndpoint,
             })
-          : connectorName;
-        chatgptRepair = {
-          ...chatgptRepair,
-          needed: action === "update",
-          reason: action === "update" ? "address_reclaimed" : undefined,
-          connectorAction: action,
-          connectorName: boundName,
-          userMessage: action === "update" ? reclaimUserMessage(boundName) : undefined,
-          mcpUrl: nextMcp,
-          previousMcpUrl: lastEndpoint?.mcpUrl ?? null,
-        };
-        if (action === "update") {
-          results.push(`安全连接地址已更换，需要更新「${boundName}」`);
+          : {
+              mcpUrl: mcpUrlFromPublic(currentUrl)!,
+              connectorName: workspaceConnectorName,
+              connectors: connectorEndpoints(info.localMcp.servers, currentUrl),
+            };
+        workspaceMcpUrl = saved.mcpUrl;
+        boundConnectorName = saved.connectorName;
+        workspaceAction = connectorAction(lastEndpoint?.mcpUrl, saved.mcpUrl);
+        if (workspaceAction === "update") results.push(`安全连接地址已更换，需要更新「${boundConnectorName}」`);
+
+        const previousById = new Map(previousConnectors.map((connector) => [connector.id, connector]));
+        connectorRepairs = saved.connectors.flatMap((connector) => {
+          const previous = previousById.get(connector.id);
+          const action = previous ? connectorAction(previous.mcpUrl, connector.mcpUrl) : "create";
+          return action === "none" ? [] : [{ ...connector, connectorAction: action, previousMcpUrl: previous?.mcpUrl ?? null }];
+        });
+        const nextIds = new Set(saved.connectors.map((connector) => connector.id));
+        staleConnectors = previousConnectors.filter((connector) => !nextIds.has(connector.id));
+        for (const connector of connectorRepairs) {
+          results.push(`${connector.connectorAction === "create" ? "新增" : "更新"}插件「${connector.connectorName}」`);
         }
+        for (const connector of staleConnectors) results.push(`本地 MCP 服务已移除，请删除插件「${connector.connectorName}」`);
       } else if (namedReady) {
         report.tunnel = report.tunnel ?? { ok: false, detail: "NAMED_TUNNEL_DOWN" };
         namedRepair = { needed: true, userMessage: NAMED_REPAIR_MESSAGE };
       } else if (expectedPublic) {
         report.tunnel = report.tunnel ?? { ok: false, detail: "安全连接未恢复" };
-        chatgptRepair = {
-          ...chatgptRepair,
-          needed: true,
-          reason: "address_reclaimed",
-          connectorAction: "update",
-          connectorName,
-          userMessage: reclaimUserMessage(connectorName),
-          mcpUrl: null,
-        };
+        workspaceAction = lastEndpoint?.mcpUrl ? "update" : "none";
+        workspaceMcpUrl = null;
+        connectorRepairs = markConnectorsForUpdate(previousConnectors);
       } else if (!currentUrl) {
         report.tunnel = { ok: true, detail: "未启用（本地模式）" };
       } else {
@@ -642,20 +721,42 @@ program
       namedRepair = { needed: true, userMessage: NAMED_REPAIR_MESSAGE };
     } else if (lastEndpoint?.publicUrl) {
       report.tunnel = { ok: false, detail: "安全连接未运行" };
-      chatgptRepair = {
-        ...chatgptRepair,
-        needed: true,
-        reason: "address_reclaimed",
-        connectorAction: "update",
-        connectorName,
-        userMessage: reclaimUserMessage(connectorName),
-      };
+      workspaceAction = lastEndpoint.mcpUrl ? "update" : "none";
+      connectorRepairs = markConnectorsForUpdate(previousConnectors);
     }
 
+    const needsLocalRepair = connectorRepairs.length > 0 || staleConnectors.length > 0;
+    const needsWorkspaceRepair = workspaceAction === "update";
+    const repairNeeded = needsWorkspaceRepair || needsLocalRepair;
+    const addressReclaimed = needsWorkspaceRepair || connectorRepairs.some((c) => c.connectorAction === "update");
+    const chatgptRepair = {
+      needed: repairNeeded,
+      reason: addressReclaimed ? "address_reclaimed" : undefined,
+      connectorAction: workspaceAction,
+      connectorName: boundConnectorName,
+      userMessage: needsLocalRepair
+        ? "按下方服务列表逐个添加、更新或删除 ChatGPT 插件。本地 MCP 授权时用 `c2c pair --server <id>` 生成专属配对码。"
+        : needsWorkspaceRepair
+          ? reclaimUserMessage(boundConnectorName)
+          : undefined,
+      mcpUrl: workspaceMcpUrl,
+      previousMcpUrl: lastEndpoint?.mcpUrl ?? null,
+      connectors: connectorRepairs,
+      staleConnectors,
+      pages: {
+        developerMode: CHATGPT_DEVELOPER_MODE_URL,
+        plugins: CHATGPT_PLUGINS_URL,
+        createConnector: CHATGPT_CREATE_CONNECTOR_URL,
+      },
+    };
+
+    const allOk = Object.values(report).every((value) => value.ok);
+    if (!allOk || namedRepair.needed) process.exitCode = 1;
     if (opts.json) {
       say(JSON.stringify({ report, repairs: results, chatgptRepair, namedRepair }));
       return;
     }
+
     say(`${PRODUCT_NAME} Doctor`);
     say("");
     const labels: Record<string, string> = {
@@ -667,14 +768,10 @@ program
       oauth: "OAuth",
       tunnel: "Tunnel",
     };
-    let allOk = true;
     for (const [key, value] of Object.entries(report)) {
       const label = labels[key] ?? key;
       if (value.ok) check(`${label}${value.detail ? `（${value.detail}）` : ""}`);
-      else {
-        cross(`${label}${value.detail ? `：${value.detail}` : ""}`);
-        allOk = false;
-      }
+      else cross(`${label}${value.detail ? `：${value.detail}` : ""}`);
     }
     for (const repair of results) say(`· ${repair}`);
     say("");
@@ -684,35 +781,71 @@ program
     }
     if (chatgptRepair.needed && chatgptRepair.userMessage) {
       say(chatgptRepair.userMessage);
-      if (chatgptRepair.mcpUrl) say(`新的连接地址：${chatgptRepair.mcpUrl}`);
-      if (chatgptRepair.pairingCode) say(`配对码：${chatgptRepair.pairingCode}`);
+      if (needsWorkspaceRepair && chatgptRepair.mcpUrl) say(`Workspace 新地址：${chatgptRepair.mcpUrl}`);
+      for (const connector of chatgptRepair.connectors) {
+        say(`${connector.connectorAction === "create" ? "新增" : "更新"}插件「${connector.connectorName}」`);
+        if (connector.previousMcpUrl) say(`旧地址：${connector.previousMcpUrl}`);
+        if (connector.mcpUrl) say(`新地址：${connector.mcpUrl}`);
+        say(`授权时运行：c2c pair --server ${connector.id}`);
+      }
+      for (const connector of chatgptRepair.staleConnectors) {
+        say(`删除已移除服务的插件「${connector.connectorName}」`);
+      }
       say("");
     }
     say(
       allOk && !chatgptRepair.needed && !namedRepair.needed
         ? "Everything looks good."
         : chatgptRepair.needed
-          ? "本地已就绪，还需要在 ChatGPT 删除并重新添加该连接。"
+          ? "本地已就绪，还需要在 ChatGPT 中更新连接。"
           : namedRepair.needed
             ? "固定域名还没连上，需要先登录 Cloudflare。"
             : "仍有问题未解决，可尝试 `c2c restart --tunnel`。"
     );
-    if (!allOk || namedRepair.needed) process.exitCode = 1;
   });
 
 // ---------------------------------------------------------------- pair / unpair
 
 program
   .command("pair")
-  .description("Generate a fresh pairing code")
+  .description("Generate a one-time pairing code (workspace by default, or --server <id> for a local MCP)")
   .option("-w, --workspace <path>")
+  .option("--server <id>", "local MCP server id shown by setup or doctor")
   .option("--json", "machine-readable output", false)
-  .action(async (opts: { workspace?: string; json: boolean }) => {
+  .action(async (opts: { workspace?: string; server?: string; json: boolean }) => {
     try {
       const { runtime } = await ensureBridge(resolveWorkspace(opts.workspace));
-      const pairing = await adminFetch<PairingResponse>(runtime, "POST", "/admin/pairing");
-      if (opts.json) say(JSON.stringify({ ok: true, pairingCode: pairing.code, expiresAt: pairing.expiresAt }));
-      else {
+      if (!opts.server) {
+        const pairing = await adminFetch<PairingResponse>(runtime, "POST", "/admin/pairing");
+        if (opts.json) {
+          say(JSON.stringify({ ok: true, pairingCode: pairing.code, expiresAt: pairing.expiresAt }));
+        } else {
+          say(`配对码：${pairing.code}`);
+          say(`（${Math.round((pairing.expiresAt - Date.now()) / 60000)} 分钟内有效，仅可使用一次）`);
+        }
+        return;
+      }
+      const info = await adminFetch<AdminInfo>(runtime, "GET", "/admin/info");
+      const service = info.localMcp.servers.find((candidate) => candidate.id === opts.server);
+      if (!service) {
+        const choices = info.localMcp.servers.map((candidate) => candidate.id).join(", ");
+        throw new Error(`Unknown MCP server id: ${opts.server}${choices ? ` (available: ${choices})` : ""}`);
+      }
+      const pairing = await adminFetch<PairingResponse>(
+        runtime,
+        "POST",
+        `/admin/pairing/${encodeURIComponent(service.id)}`
+      );
+      if (opts.json) {
+        say(JSON.stringify({
+          ok: true,
+          serverId: pairing.serverId,
+          serverName: pairing.serverName,
+          pairingCode: pairing.code,
+          expiresAt: pairing.expiresAt,
+        }));
+      } else {
+        say(`服务：${pairing.serverName} (${pairing.serverId})`);
         say(`配对码：${pairing.code}`);
         say(`（${Math.round((pairing.expiresAt - Date.now()) / 60000)} 分钟内有效，仅可使用一次）`);
       }
@@ -726,15 +859,10 @@ program
   .description("Revoke ChatGPT's access to this workspace immediately")
   .option("-w, --workspace <path>")
   .action(async (opts: { workspace?: string }) => {
-    const root = resolveWorkspace(opts.workspace);
-    const workspace = new Workspace(root);
+    const workspace = new Workspace(resolveWorkspace(opts.workspace));
     const runtime = await findLiveBridge(workspace.id);
-    if (runtime) {
-      await adminFetch(runtime, "POST", "/admin/revoke-all");
-    } else {
-      // bridge not running: revoke directly in the persisted store
-      new AuthStore(workspace.id).revokeAll();
-    }
+    if (runtime) await adminFetch(runtime, "POST", "/admin/revoke-all");
+    else new AuthStore(workspace.id).revokeAll();
     check("已断开 ChatGPT 对当前项目的访问（所有令牌已吊销）");
   });
 
@@ -770,8 +898,7 @@ program
   .option("--json", "machine-readable output", false)
   .action((opts: { workspace?: string; json: boolean }) => {
     const workspace = new Workspace(resolveWorkspace(opts.workspace));
-    const project = workspace.detectProject();
-    const data = { workspaceId: workspace.id, name: workspace.name, root: workspace.root, ...project };
+    const data = { workspaceId: workspace.id, name: workspace.name, root: workspace.root, ...workspace.detectProject() };
     if (opts.json) say(JSON.stringify(data));
     else {
       say(`Workspace：${data.name}（${data.workspaceId}）`);
@@ -828,7 +955,7 @@ acceptUnusedWorkspaceOption(
 )
   .action((opts: { force: boolean; json: boolean }) => {
     const file = path.join(getStateDir(), "update-check.json");
-    const today = new Date().toLocaleDateString("en-CA"); // YYYY-MM-DD in local tz
+    const today = new Date().toLocaleDateString("en-CA");
     let last: { date?: string; updateAvailable?: boolean } = {};
     try {
       last = JSON.parse(fs.readFileSync(file, "utf8")) as typeof last;
@@ -856,8 +983,6 @@ acceptUnusedWorkspaceOption(
     const local = runGit(["rev-parse", "HEAD"]);
     const remote = runGit(["ls-remote", "origin", "HEAD"]);
     if (!local.ok || !remote.ok || !remote.stdout) {
-      // Offline or not a git checkout: skip quietly and retry tomorrow-ish (do not
-      // record the date so a transient failure does not suppress the daily check).
       emit({ checked: false, updateAvailable: false, note: "无法检查更新（离线或非 git 安装），已跳过。" });
       return;
     }
@@ -950,9 +1075,7 @@ session
       }
       const waitingRaw = opts.waitingFor?.trim();
       const waitingNorm = waitingRaw
-        ? waitingRaw.toLowerCase() === "none"
-          ? "none"
-          : waitingRaw.toUpperCase()
+        ? waitingRaw.toLowerCase() === "none" ? "none" : waitingRaw.toUpperCase()
         : undefined;
       if (waitingNorm && !WAITING_FOR.includes(waitingNorm as WaitingFor)) {
         throw new Error(`waiting-for must be one of ${WAITING_FOR.join(", ")}`);
@@ -970,7 +1093,7 @@ session
         checkpoint: protocolRaw
           ? {
               protocolState: protocolRaw as ProtocolState,
-              waitingFor: (waitingNorm as WaitingFor | undefined) ?? undefined,
+              waitingFor: waitingNorm as WaitingFor | undefined,
               originalGoal: opts.goal,
               completedSubtasks: opts.completedSubtasks,
               knownIssues: opts.knownIssues,
@@ -998,6 +1121,8 @@ session
     else if (result.keptProject) check("已清除当前对话，合集绑定仍保留");
     else check("已清除会话记录，下次任务将新建 ChatGPT 会话");
   });
+
+// ---------------------------------------------------------------- prefs
 
 const prefsCmd = program
   .command("prefs")
@@ -1053,6 +1178,8 @@ acceptUnusedWorkspaceOption(
       handleCliError(error, opts.json);
     }
   });
+
+// ---------------------------------------------------------------- record (hidden)
 
 program
   .command("record", { hidden: true })
@@ -1118,6 +1245,8 @@ program
     }
   );
 
+// ---------------------------------------------------------------- tunnel
+
 const tunnelCmd = program.command("tunnel").description("Choose or inspect the public connection for this workspace");
 
 tunnelCmd
@@ -1158,17 +1287,13 @@ tunnelCmd
       const previous = readTunnelState(workspace.id);
       if (mode === "quick") {
         const state = chooseQuickTunnel(workspace.id);
-        if (await findLiveBridge(workspace.id)) {
-          if (previous.preference === "named") await stopBridge(root);
-        }
+        if (previous.preference === "named" && (await findLiveBridge(workspace.id))) await stopBridge(root);
         const payload = { ...tunnelChoicePayload(workspace), state };
         if (opts.json) say(JSON.stringify(payload));
         else check("已选用临时地址");
         return;
       }
-      if (mode !== "named") {
-        throw new Error("mode must be quick or named");
-      }
+      if (mode !== "named") throw new Error("mode must be quick or named");
       const zone = parseZoneInput(opts.zone ?? "");
       if (!zone) {
         const payload = {
@@ -1177,11 +1302,8 @@ tunnelCmd
           userMessage: "请告诉我已经加在 Cloudflare 上的域名，例如 example.com",
           loginPrompt: NAMED_LOGIN_PROMPT,
         };
-        if (opts.json) {
-          say(JSON.stringify(payload));
-          return;
-        }
-        say(payload.userMessage);
+        if (opts.json) say(JSON.stringify(payload));
+        else say(payload.userMessage);
         return;
       }
       if (!opts.json) say(NAMED_LOGIN_PROMPT);
@@ -1220,8 +1342,7 @@ acceptUnusedWorkspaceOption(
   .action(async (opts: { json: boolean }) => {
     try {
       if (!opts.json) say(NAMED_LOGIN_PROMPT);
-      const account = new ProcessCloudflaredAccount();
-      await account.login();
+      await new ProcessCloudflaredAccount().login();
       const payload = { ok: true, loggedIn: hasCloudflaredCert() };
       if (opts.json) say(JSON.stringify(payload));
       else check("Cloudflare 已登录");

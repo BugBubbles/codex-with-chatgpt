@@ -8,10 +8,10 @@ export interface PairingSession {
   id: string;
   codeHash: Buffer;
   workspaceId: string;
+  serverId?: string;
   createdAt: number;
   expiresAt: number;
   attemptsLeft: number;
-  used: boolean;
 }
 
 export interface PairingVerifyOk {
@@ -32,11 +32,10 @@ const ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 
 function generateCode(length = 8): string {
   const chars: string[] = [];
+  const limit = Math.floor(256 / ALPHABET.length) * ALPHABET.length;
   while (chars.length < length) {
-    const bytes = randomBytes(length * 2);
-    for (const byte of bytes) {
-      // rejection sampling for uniformity
-      if (byte < Math.floor(256 / ALPHABET.length) * ALPHABET.length) {
+    for (const byte of randomBytes(length * 2)) {
+      if (byte < limit) {
         chars.push(ALPHABET[byte % ALPHABET.length]);
         if (chars.length === length) break;
       }
@@ -65,6 +64,7 @@ export interface PairingManagerOptions {
 }
 
 export class PairingManager {
+  /** Keyed by `serverId ?? ""` — one active session per target (workspace or local MCP). */
   private sessions = new Map<string, PairingSession>();
   private ipHits = new Map<string, { count: number; resetAt: number }>();
   private readonly ttlMs: number;
@@ -82,20 +82,21 @@ export class PairingManager {
     this.ipRateWindowMs = opts.ipRateWindowMs ?? 60_000;
   }
 
-  /** Create a new pairing session. Invalidates previous sessions (one active at a time). */
-  create(): { sessionId: string; code: string; expiresAt: number } {
-    this.sessions.clear();
+  /** Create a new pairing session, replacing only the session for the same target. */
+  create(serverId?: string): { sessionId: string; code: string; expiresAt: number } {
+    const key = serverId ?? "";
     const raw = generateCode();
+    const now = Date.now();
     const session: PairingSession = {
       id: randomBytes(16).toString("hex"),
       codeHash: hashCode(raw),
       workspaceId: this.workspaceId,
-      createdAt: Date.now(),
-      expiresAt: Date.now() + this.ttlMs,
+      ...(serverId ? { serverId } : {}),
+      createdAt: now,
+      expiresAt: now + this.ttlMs,
       attemptsLeft: this.maxAttempts,
-      used: false,
     };
-    this.sessions.set(session.id, session);
+    this.sessions.set(key, session);
     return { sessionId: session.id, code: formatPairingCode(raw), expiresAt: session.expiresAt };
   }
 
@@ -111,47 +112,37 @@ export class PairingManager {
     return entry.count <= this.ipRateLimit;
   }
 
-  verify(codeInput: string, ip?: string): PairingVerifyResult {
-    if (!this.checkIpRate(ip)) {
-      return { ok: false, reason: "rate_limited" };
-    }
-    const normalized = normalizePairingCode(codeInput);
-    const inputHash = hashCode(normalized);
-    const now = Date.now();
+  verify(codeInput: string, ip?: string, serverId?: string): PairingVerifyResult {
+    if (!this.checkIpRate(ip)) return { ok: false, reason: "rate_limited" };
+    const key = serverId ?? "";
+    const session = this.sessions.get(key);
+    if (!session) return { ok: false, reason: "no_active_session" };
 
-    const active = [...this.sessions.values()].filter((s) => !s.used);
-    if (active.length === 0) return { ok: false, reason: "no_active_session" };
-
-    for (const session of active) {
-      if (now > session.expiresAt) {
-        this.sessions.delete(session.id);
-        return { ok: false, reason: "expired" };
-      }
-      if (session.attemptsLeft <= 0) {
-        this.sessions.delete(session.id);
-        return { ok: false, reason: "too_many_attempts" };
-      }
-      const match = timingSafeEqual(inputHash, session.codeHash);
-      if (match) {
-        // one-time use: destroy immediately
-        session.used = true;
-        this.sessions.delete(session.id);
-        return { ok: true, sessionId: session.id };
-      }
-      session.attemptsLeft--;
-      if (session.attemptsLeft <= 0) {
-        this.sessions.delete(session.id);
-        return { ok: false, reason: "too_many_attempts" };
-      }
-      return { ok: false, reason: "invalid", attemptsLeft: session.attemptsLeft };
+    if (Date.now() > session.expiresAt) {
+      this.sessions.delete(key);
+      return { ok: false, reason: "expired" };
     }
-    return { ok: false, reason: "no_active_session" };
+    if (session.attemptsLeft <= 0) {
+      this.sessions.delete(key);
+      return { ok: false, reason: "too_many_attempts" };
+    }
+    const inputHash = hashCode(normalizePairingCode(codeInput));
+    if (timingSafeEqual(inputHash, session.codeHash)) {
+      this.sessions.delete(key);
+      return { ok: true, sessionId: session.id };
+    }
+    session.attemptsLeft--;
+    if (session.attemptsLeft <= 0) {
+      this.sessions.delete(key);
+      return { ok: false, reason: "too_many_attempts" };
+    }
+    return { ok: false, reason: "invalid", attemptsLeft: session.attemptsLeft };
   }
 
   hasActiveSession(): boolean {
     const now = Date.now();
     for (const session of this.sessions.values()) {
-      if (!session.used && now <= session.expiresAt) return true;
+      if (now <= session.expiresAt) return true;
     }
     return false;
   }

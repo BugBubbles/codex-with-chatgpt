@@ -1,6 +1,14 @@
 import { Router, type Request, type Response, urlencoded, json } from "express";
 import { randomBytes } from "node:crypto";
-import { AuthStore, SUPPORTED_SCOPES, base64UrlSha256, filterScopes, safeEqual } from "./store.js";
+import {
+  AuthStore,
+  LOCAL_MCP_SCOPES,
+  SUPPORTED_SCOPES,
+  WORKSPACE_SCOPES,
+  base64UrlSha256,
+  resolveScopes,
+  safeEqual,
+} from "./store.js";
 import { PairingManager } from "../pairing/manager.js";
 import type { Logger } from "../logger/index.js";
 import { PRODUCT_NAME } from "../version.js";
@@ -11,7 +19,15 @@ export interface OAuthDeps {
   pairing: PairingManager;
   workspaceName: string;
   getBaseUrl: (req: Request) => string;
+  getMcpService: (serverId: string) => { id: string; name: string } | undefined;
   logger: Logger;
+}
+
+interface ResourceTarget {
+  uri: string;
+  serverId?: string;
+  serverName?: string;
+  allowedScopes: readonly string[];
 }
 
 interface PendingAuthRequest {
@@ -21,22 +37,20 @@ interface PendingAuthRequest {
   scopes: string[];
   state?: string;
   codeChallenge: string;
-  resource?: string;
+  resource: string;
+  serverId?: string;
+  serverName?: string;
   expiresAt: number;
 }
 
 function isAllowedRedirectUri(uri: string): boolean {
-  let parsed: URL;
   try {
-    parsed = new URL(uri);
+    const parsed = new URL(uri);
+    return parsed.protocol === "https:"
+      || (parsed.protocol === "http:" && (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1"));
   } catch {
     return false;
   }
-  if (parsed.protocol === "https:") return true;
-  if (parsed.protocol === "http:" && (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1")) {
-    return true;
-  }
-  return false;
 }
 
 function authorizationServerMetadata(base: string): Record<string, unknown> {
@@ -55,19 +69,67 @@ function authorizationServerMetadata(base: string): Record<string, unknown> {
   };
 }
 
-function protectedResourceMetadata(base: string): Record<string, unknown> {
+function protectedResourceMetadata(
+  base: string,
+  server?: { id: string; name: string }
+): Record<string, unknown> {
+  const cleanBase = base.replace(/\/+$/, "");
   return {
-    resource: `${base}/mcp`,
+    resource: server ? `${cleanBase}/mcp/${encodeURIComponent(server.id)}` : `${cleanBase}/mcp`,
     authorization_servers: [base],
-    scopes_supported: [...SUPPORTED_SCOPES],
+    scopes_supported: server ? [...LOCAL_MCP_SCOPES] : [...WORKSPACE_SCOPES],
     bearer_methods_supported: ["header"],
-    resource_name: PRODUCT_NAME,
+    resource_name: server ? server.name : PRODUCT_NAME,
+  };
+}
+
+function resolveResource(
+  value: string | undefined,
+  base: string,
+  getMcpService: OAuthDeps["getMcpService"]
+): ResourceTarget | null {
+  const cleanBase = base.replace(/\/+$/, "");
+  const workspaceUri = `${cleanBase}/mcp`;
+  if (!value) return { uri: workspaceUri, allowedScopes: WORKSPACE_SCOPES };
+  try {
+    const resourceUrl = new URL(value);
+    const baseUrl = new URL(base);
+    if (resourceUrl.origin !== baseUrl.origin || resourceUrl.search || resourceUrl.hash) return null;
+    const normalized = `${resourceUrl.origin}${resourceUrl.pathname.replace(/\/+$/, "")}`;
+    if (normalized === workspaceUri) return { uri: workspaceUri, allowedScopes: WORKSPACE_SCOPES };
+    const prefix = `${workspaceUri}/`;
+    if (!normalized.startsWith(prefix)) return null;
+    const encodedServerId = normalized.slice(prefix.length);
+    if (!encodedServerId || encodedServerId.includes("/")) return null;
+    const server = getMcpService(decodeURIComponent(encodedServerId));
+    if (!server) return null;
+    const uri = `${prefix}${encodeURIComponent(server.id)}`;
+    if (normalized !== uri) return null;
+    return { uri, serverId: server.id, serverName: server.name, allowedScopes: LOCAL_MCP_SCOPES };
+  } catch {
+    return null;
+  }
+}
+
+function tokenResponse(tokens: {
+  accessToken: string;
+  refreshToken: string | null;
+  expiresIn: number | null;
+  scopes: string[];
+}): Record<string, unknown> {
+  return {
+    access_token: tokens.accessToken,
+    token_type: "Bearer",
+    ...(tokens.expiresIn === null ? {} : { expires_in: tokens.expiresIn }),
+    refresh_token: tokens.refreshToken ?? undefined,
+    scope: tokens.scopes.join(" "),
   };
 }
 
 function pairingPage(opts: {
   requestId: string;
   workspaceName: string;
+  serverName?: string;
   scopes: string[];
   error?: string;
 }): string {
@@ -75,8 +137,9 @@ function pairingPage(opts: {
     "workspace.read": "Read files in this workspace",
     "workspace.search": "Search this workspace",
     "git.read": "Read git status and diffs",
-    "execution.read": "Read Codex execution summaries",
-    "execution.write": "Run and cancel Codex tasks in this workspace",
+    "execution.read": "Read execution summaries",
+    "execution.write": "Write workspace files and run sandboxed Python",
+    "mcp.tools": `Use tools from local MCP server ${opts.serverName ?? ""}`.trim(),
     offline_access: "Stay connected between sessions",
   };
   const scopeList = opts.scopes
@@ -88,6 +151,9 @@ function pairingPage(opts: {
   const escapedProductName = escapeHtml(PRODUCT_NAME);
   const escapedWorkspaceName = escapeHtml(opts.workspaceName);
   const escapedRequestId = escapeHtml(opts.requestId);
+  const heading = opts.serverName
+    ? `ChatGPT is requesting access to <strong>${escapeHtml(opts.serverName)}</strong> through <strong>${escapedWorkspaceName}</strong>:`
+    : `ChatGPT is requesting scoped access to workspace <strong>${escapedWorkspaceName}</strong>:`;
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -120,7 +186,7 @@ function pairingPage(opts: {
 <body>
 <div class="card">
   <h1>${escapedProductName}</h1>
-  <p class="sub">ChatGPT is requesting scoped access to workspace <strong>${escapedWorkspaceName}</strong>:</p>
+  <p class="sub">${heading}</p>
   <ul>${scopeList}</ul>
   <form method="POST" action="authorize">
     <input type="hidden" name="request_id" value="${escapedRequestId}">
@@ -129,7 +195,7 @@ function pairingPage(opts: {
     ${errorHtml}
     <button type="submit">Connect</button>
   </form>
-  <p class="hint">The pairing code was generated by Codex on this computer.<br>It expires in a few minutes.</p>
+  <p class="hint">The pairing code was generated locally by c2c.<br>It expires in a few minutes.</p>
 </div>
 </body>
 </html>`;
@@ -151,14 +217,22 @@ export function createOAuthRouter(deps: OAuthDeps): Router {
   const asMetadataHandler = (req: Request, res: Response): void => {
     res.json(authorizationServerMetadata(deps.getBaseUrl(req)));
   };
-  const prMetadataHandler = (req: Request, res: Response): void => {
+  const workspacePrMetadata = (req: Request, res: Response): void => {
     res.json(protectedResourceMetadata(deps.getBaseUrl(req)));
   };
   router.get("/.well-known/oauth-authorization-server", asMetadataHandler);
   router.get("/.well-known/oauth-authorization-server/mcp", asMetadataHandler);
   router.get("/.well-known/openid-configuration", asMetadataHandler);
-  router.get("/.well-known/oauth-protected-resource", prMetadataHandler);
-  router.get("/.well-known/oauth-protected-resource/mcp", prMetadataHandler);
+  router.get("/.well-known/oauth-protected-resource", workspacePrMetadata);
+  router.get("/.well-known/oauth-protected-resource/mcp", workspacePrMetadata);
+  router.get("/.well-known/oauth-protected-resource/mcp/:serverId", (req, res) => {
+    const server = deps.getMcpService(req.params.serverId);
+    if (!server) {
+      res.status(404).json({ error: "not_found" });
+      return;
+    }
+    res.json(protectedResourceMetadata(deps.getBaseUrl(req), server));
+  });
 
   // ---- Dynamic Client Registration (RFC 7591) ------------------------------
 
@@ -222,15 +296,16 @@ export function createOAuthRouter(deps: OAuthDeps): Router {
       fail("invalid_request", "PKCE with S256 is required");
       return;
     }
-    const requestedScopes = query.scope?.split(/[\s+]+/).filter(Boolean) ?? [];
-    const unsupportedScopes = requestedScopes.filter(
-      (scope) => !(SUPPORTED_SCOPES as readonly string[]).includes(scope)
-    );
-    if (unsupportedScopes.length > 0) {
-      fail("invalid_scope", "One or more requested scopes are not supported");
+    const target = resolveResource(query.resource, deps.getBaseUrl(req), deps.getMcpService);
+    if (!target) {
+      fail("invalid_target", "resource must identify the workspace or a configured local MCP service");
       return;
     }
-    const scopes = filterScopes(query.scope);
+    const scopes = resolveScopes(query.scope, target.allowedScopes);
+    if (!scopes) {
+      fail("invalid_scope", "One or more requested scopes are not supported for this resource");
+      return;
+    }
     const request: PendingAuthRequest = {
       id: randomBytes(16).toString("hex"),
       clientId: client.clientId,
@@ -238,7 +313,9 @@ export function createOAuthRouter(deps: OAuthDeps): Router {
       scopes,
       state: query.state,
       codeChallenge: query.code_challenge,
-      resource: query.resource,
+      resource: target.uri,
+      serverId: target.serverId,
+      serverName: target.serverName,
       expiresAt: Date.now() + 10 * 60_000,
     };
     pendingRequests.set(request.id, request);
@@ -246,7 +323,12 @@ export function createOAuthRouter(deps: OAuthDeps): Router {
     res
       .status(200)
       .type("html")
-      .send(pairingPage({ requestId: request.id, workspaceName: deps.workspaceName, scopes }));
+      .send(pairingPage({
+        requestId: request.id,
+        workspaceName: deps.workspaceName,
+        serverName: request.serverName,
+        scopes,
+      }));
   });
 
   router.post("/oauth/authorize", urlencoded({ extended: false }), (req, res) => {
@@ -258,14 +340,14 @@ export function createOAuthRouter(deps: OAuthDeps): Router {
       res.status(400).send("This authorization request has expired. Please reconnect from ChatGPT.");
       return;
     }
-    const verdict = deps.pairing.verify(body.pairing_code ?? "", req.ip);
+    const verdict = deps.pairing.verify(body.pairing_code ?? "", req.ip, request.serverId);
     if (!verdict.ok) {
       const messages: Record<string, string> = {
         invalid: `Incorrect pairing code.${verdict.attemptsLeft !== undefined ? ` ${verdict.attemptsLeft} attempts left.` : ""}`,
-        expired: "This pairing code has expired. Ask Codex to generate a new one.",
-        too_many_attempts: "Too many incorrect attempts. Ask Codex to generate a new pairing code.",
+        expired: "This pairing code has expired. Generate a new one.",
+        too_many_attempts: "Too many incorrect attempts. Generate a new pairing code.",
         rate_limited: "Too many attempts. Please wait a minute and try again.",
-        no_active_session: "No active pairing session. Ask Codex to generate a pairing code.",
+        no_active_session: "No active pairing session. Generate a pairing code first.",
       };
       deps.logger.warn(`Pairing verification failed: ${verdict.reason}`);
       setAuthSecurityHeaders(res);
@@ -276,6 +358,7 @@ export function createOAuthRouter(deps: OAuthDeps): Router {
           pairingPage({
             requestId: request.id,
             workspaceName: deps.workspaceName,
+            serverName: request.serverName,
             scopes: request.scopes,
             error: messages[verdict.reason] ?? "Verification failed.",
           })
@@ -324,15 +407,9 @@ export function createOAuthRouter(deps: OAuthDeps): Router {
         res.status(400).json({ error: "invalid_grant", error_description: "PKCE verification failed" });
         return;
       }
-      const tokens = deps.store.issueTokens({ clientId, scopes: record.scopes });
+      const tokens = deps.store.issueTokens({ clientId, scopes: record.scopes, resource: record.resource });
       deps.logger.info(`Issued access token for client ${clientId}`);
-      res.json({
-        access_token: tokens.accessToken,
-        token_type: "Bearer",
-        expires_in: tokens.expiresIn,
-        refresh_token: tokens.refreshToken ?? undefined,
-        scope: tokens.scopes.join(" "),
-      });
+      res.json(tokenResponse(tokens));
       return;
     }
 
@@ -347,13 +424,7 @@ export function createOAuthRouter(deps: OAuthDeps): Router {
         res.status(400).json({ error: result.reason });
         return;
       }
-      res.json({
-        access_token: result.tokens.accessToken,
-        token_type: "Bearer",
-        expires_in: result.tokens.expiresIn,
-        refresh_token: result.tokens.refreshToken ?? undefined,
-        scope: result.tokens.scopes.join(" "),
-      });
+      res.json(tokenResponse(result.tokens));
       return;
     }
 

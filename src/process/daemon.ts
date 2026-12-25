@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { ensureDir, getStateDir } from "../config/paths.js";
+import { stateSubdir } from "../config/paths.js";
 import { findBridgeObservation, findLiveBridge, probeBridge, readRuntimeState, type RuntimeState } from "../bridge/runtime.js";
 import { Workspace } from "../workspace/manager.js";
 
@@ -39,8 +39,7 @@ export async function ensureBridge(workspaceRoot: string, opts: { port?: number 
     );
   }
 
-  const logDir = ensureDir(path.join(getStateDir(), "logs"));
-  const logFile = path.join(logDir, `bridge-${workspace.id}.out.log`);
+  const logFile = path.join(stateSubdir("logs"), `bridge-${workspace.id}.out.log`);
   const out = fs.openSync(logFile, "a", 0o600);
   try {
     // Existing files may have been created with a permissive umask. Keep the
@@ -81,22 +80,16 @@ export async function adminFetch<T = unknown>(
   route: string,
   timeoutMs = 60_000
 ): Promise<T> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const response = await fetch(`http://127.0.0.1:${runtime.port}${route}`, {
-      method,
-      headers: { Authorization: `Bearer ${runtime.adminToken}` },
-      signal: controller.signal,
-    });
-    const body = (await response.json().catch(() => ({}))) as T & { message?: string };
-    if (!response.ok) {
-      throw new Error((body as { message?: string }).message ?? `Admin request failed (${response.status})`);
-    }
-    return body;
-  } finally {
-    clearTimeout(timer);
+  const response = await fetch(`http://127.0.0.1:${runtime.port}${route}`, {
+    method,
+    headers: { Authorization: `Bearer ${runtime.adminToken}` },
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  const body = (await response.json().catch(() => ({}))) as T & { message?: string };
+  if (!response.ok) {
+    throw new Error((body as { message?: string }).message ?? `Admin request failed (${response.status})`);
   }
+  return body;
 }
 
 export async function stopBridge(workspaceRoot: string): Promise<boolean> {
