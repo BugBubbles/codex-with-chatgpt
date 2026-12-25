@@ -139,21 +139,12 @@ function packageMetadata(prefix: string): { packageCount: number; pythonVersion:
   }
 
   let pythonVersion: string | null = null;
-<<<<<<< HEAD
   let pythonFile: string | null = null;
   // Standard Conda filenames identify Python directly; retain a fallback for
   // nonstandard metadata names without reading every package on normal installs.
   const candidates = entries.filter((name) => /^python-\d/.test(name));
   const others = entries.filter((name) => !/^python-\d/.test(name));
   for (const name of [...candidates, ...others]) {
-=======
-  // Prioritize `python-*.json` so discovery does not parse hundreds of unrelated package files.
-  const ordered = [
-    ...entries.filter((name) => name.startsWith("python-")),
-    ...entries.filter((name) => !name.startsWith("python-")),
-  ];
-  for (const name of ordered) {
->>>>>>> dev
     if (pythonVersion !== null) break;
     const file = path.join(metaDir, name);
     try {

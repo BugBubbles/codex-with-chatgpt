@@ -190,38 +190,12 @@ function isPathInScope(filePath: string, scope?: string): boolean {
   return filePath === scope || filePath.startsWith(scope + "/");
 }
 
-<<<<<<< HEAD
 interface DiffSnapshot {
   state: string;
   full: Buffer;
   expiresAt: number;
   bytes: number;
 }
-=======
-function emptyDiff(isRepo: boolean, mode: DiffMode): GitDiffResult {
-  return {
-    isRepo,
-    mode,
-    totalBytes: 0,
-    offset: 0,
-    returnedBytes: 0,
-    hasMore: false,
-    nextOffset: null,
-    diff: "",
-  };
-}
-
-export function gitDiff(
-  target: GitTarget,
-  opts: GitDiffOptions = {},
-  relPath?: string
-): GitDiffResult {
-  const root = typeof target === "string" ? target : target.root;
-  const ignoreRules =
-    typeof target === "object" && target.ignoreRules
-      ? target.ignoreRules
-      : new IgnoreRules(root);
->>>>>>> dev
 
 const diffSnapshots = new Map<string, DiffSnapshot>();
 const pendingDiffs = new Map<string, { state: string | null; value: Promise<Buffer | null> }>();
@@ -375,15 +349,10 @@ async function prepareDiff(root: string, ignoreRules: IgnoreRules, mode: DiffMod
     "--",
     ".",
   ];
-<<<<<<< HEAD
   const listResult = await runGit(root, listArgs);
   if (!listResult.ok) {
     return null;
   }
-=======
-  const listResult = runGit(root, listArgs);
-  if (!listResult.ok) return emptyDiff(false, mode);
->>>>>>> dev
 
   const tokens = listResult.stdout.split("\0");
   const safePaths: string[] = [];
@@ -415,12 +384,8 @@ async function prepareDiff(root: string, ignoreRules: IgnoreRules, mode: DiffMod
     }
   }
 
-<<<<<<< HEAD
   return { state: await diffState(root, mode, listResult), safePaths };
 }
-=======
-  if (safePaths.length === 0) return emptyDiff(true, mode);
->>>>>>> dev
 
 async function buildDiff(root: string, mode: DiffMode, safePaths: string[]): Promise<Buffer | null> {
   if (safePaths.length === 0) return Buffer.alloc(0);
@@ -442,7 +407,6 @@ async function buildDiff(root: string, mode: DiffMode, safePaths: string[]): Pro
       "--",
       ...pathspecs,
     ];
-<<<<<<< HEAD
     const diffResult = await runGit(root, diffArgs);
     if (!diffResult.ok) {
       // Fail closed on any batch error: never return partial silent success
@@ -455,14 +419,6 @@ async function buildDiff(root: string, mode: DiffMode, safePaths: string[]): Pro
         return null;
       }
       chunks.push(Buffer.from(diffResult.stdout, "utf8"));
-=======
-    const diffResult = runGit(root, diffArgs);
-    if (!diffResult.ok) return emptyDiff(false, mode);
-    if (diffResult.stdout) {
-      const chunkBytes = Buffer.byteLength(diffResult.stdout, "utf8");
-      if (totalAggregateBytes + chunkBytes > MAX_AGGREGATE_DIFF_BYTES) return emptyDiff(false, mode);
-      combinedDiff += diffResult.stdout;
->>>>>>> dev
       totalAggregateBytes += chunkBytes;
     }
   }
