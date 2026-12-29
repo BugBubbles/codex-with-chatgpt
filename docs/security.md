@@ -9,10 +9,10 @@ The implementation is **fail-closed**: user Python starts only after every manda
 ## Trust boundaries
 
 1. One bridge serves exactly one workspace and OAuth tokens remain workspace-bound.
-2. Workspace content is untrusted project data; it is never treated as instructions.
+2. The workspace root AGENTS.md is read-only project guidance subordinate to user instructions and tool permissions. Other workspace content remains untrusted project data.
 3. `execution.read` is required for read-only `conda_environments`; `execution.write` is required for `python_write_file` and `python_execute`.
 4. `python_write_file` retains canonical-path, symlink-escape, sensitive-path, size and atomic-write protections.
-5. `python_execute` treats the connected workspace as its writable filesystem boundary and blocks access outside that boundary except for explicitly read-only runtime paths.
+5. `python_execute` treats the connected workspace as its writable filesystem boundary, with a read-only exception for its root AGENTS.md, and blocks access outside that boundary except for explicitly read-only runtime paths. Runtime read permissions do not permit reading an external AGENTS.md.
 6. A dedicated file descriptor carries a sandbox-ready handshake from the bootstrap to the Node parent. User code cannot run before that descriptor is closed.
 
 ## Bootstrap ordering
@@ -139,9 +139,19 @@ stdout/stderr still pass through the existing execution-output sanitizer. Known 
 
 This sandbox materially reduces authority but is not equivalent to a VM or separately administered OS account:
 
-- User code has full read/write authority inside the connected workspace.
+- User code has read/write authority inside the connected workspace except for its root AGENTS.md.
 - Aggregate disk usage is not cgroup/filesystem-quota controlled.
 - Linux kernel or interpreter vulnerabilities remain possible.
 - The read-only Python runtime allow-list may expose public system library/package data; a selected Conda environment deliberately exposes all files under that environment prefix for reading.
 - Forked Python code inherits the same sandbox and may run until the process/CPU/wall limits terminate it.
 - A dedicated VM/container/user account is still stronger for hostile multi-tenant code.
+
+## Workspace root AGENTS.md protection
+
+The root instructions file is discoverable through `workspace_info` text response (`agentsMd`) and readable through `read_file`. Only the connected root is inspected; there is no home, parent or system fallback. Subdirectory AGENTS.md files retain ordinary workspace permissions. Existing sensitive-file and workspace-containment rules still apply.
+
+`python_write_file` rejects creating or replacing the root file, including canonical aliases. Python execution uses a separate trusted filesystem supervisor. Seccomp notifications copy filesystem arguments into that supervisor; allowed paths are resolved against pinned directory descriptors using `openat2` with `RESOLVE_BENEATH` and `RESOLVE_NO_SYMLINKS`. Approved opens return descriptors through `SECCOMP_IOCTL_NOTIF_ADDFD`; pathname syscalls are never continued after a userspace path check. The supervisor denies writes, truncation, deletion, renaming and replacement of the root file, its canonical target and hard-link aliases. Read-only descriptors cannot be used for shared writable mappings. Filesystem metadata writes and unsupported ioctls remain denied by seccomp. Only process/thread creation uses CONTINUE, with its bounds independently enforced by the inherited sandbox and resource limits.
+
+The supervisor requires kernel seccomp notification/ADDFD support and parent-to-child memory reads. Setup fails closed before user code if protection cannot be established. The notification listener is closed and execution descendants are cleaned up when the worker finishes. Existing local file permissions and ownership are never changed.
+
+Low-level compatibility limits: named-pipe I/O, caller-specified `openat2` resolution flags, and hard linking via `AT_EMPTY_PATH` are unsupported. Ioctls are limited to documented terminal/read-count/per-descriptor controls and filesystem read-only queries. Syscall numbers newer than the supported x86_64 policy return ENOSYS until reviewed. These restrictions prevent alternate metadata or pathname APIs from bypassing instructions-file protection. Other sensitive workspace files, such as .env, retain the existing writable-workspace trust boundary.

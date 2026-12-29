@@ -2,6 +2,8 @@
 
 > ChatGPT reasons and writes Python; the local bridge executes it inside a fail-closed Linux sandbox.
 
+The connected workspace root AGENTS.md is readable through `read_file`; `workspace_info` text response (`agentsMd`) reports its availability. File-writing and Python-execution tools cannot create, modify, delete or replace it. The bridge never falls back to a home, parent or system AGENTS.md. Subdirectory AGENTS.md files retain ordinary workspace file permissions.
+
 The `python` branch provides the workspace/OAuth/tunnel/read tooling and direct Python authoring surface, with Python execution confined by a strict non-root sandbox based on Linux Landlock, seccomp, `no_new_privs`, resource limits, and a scrubbed environment.
 
 ## MCP tools
@@ -80,7 +82,7 @@ Bridge operators can adjust bounded defaults with `C2C_SANDBOX_MEMORY_BYTES`, `C
 
 ## Important residual boundary
 
-The **workspace itself is the writable trust boundary** for `python_execute`. Unlike `read_file` and `python_write_file`, arbitrary Python execution cannot selectively subtract sensitive children from a writable directory with Landlock ABI 4. Therefore Python code can read or modify files that already exist inside the connected workspace, including a workspace-local `.env` if one is present.
+The **workspace itself is the writable trust boundary** for `python_execute`, with a separate supervisor-enforced read-only exception for the root AGENTS.md. Unlike `read_file` and `python_write_file`, arbitrary Python execution cannot selectively subtract sensitive children from a writable directory with Landlock ABI 4. Therefore Python code can read or modify other files that already exist inside the connected workspace, including a workspace-local `.env` if one is present.
 
 Keep secrets that must never be visible to model-authored Python outside the connected workspace. The sandbox is intended to prevent access to the rest of the user's home directory, unrelated projects, network endpoints and peer processes.
 

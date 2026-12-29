@@ -9,6 +9,11 @@ export { WorkspaceError, type WorkspaceErrorCode } from "./errors.js";
 
 const CASE_INSENSITIVE = process.platform === "win32" || process.platform === "darwin";
 const normCase = (p: string): string => (CASE_INSENSITIVE ? p.toLowerCase() : p);
+const atOrBelow = (parent: string, candidate: string): boolean => {
+  const base = normCase(parent);
+  const value = normCase(candidate);
+  return value === base || value.startsWith(base.endsWith(path.sep) ? base : base + path.sep);
+};
 
 export interface ReadFileResult {
   path: string;
@@ -85,9 +90,7 @@ export class Workspace {
   }
 
   private contains(candidate: string): boolean {
-    const r = normCase(this.root);
-    const c = normCase(candidate);
-    return c === r || c.startsWith(r + path.sep);
+    return atOrBelow(this.root, candidate);
   }
 
   /**
@@ -114,7 +117,7 @@ export class Workspace {
    * Resolve an untrusted path to a canonical absolute path inside the workspace.
    * Throws PATH_OUTSIDE_WORKSPACE or ACCESS_DENIED_SENSITIVE_FILE.
    */
-  resolve(requested: string, opts: { allowSensitive?: boolean } = {}): { abs: string; rel: string } {
+  resolve(requested: string, opts: { allowSensitive?: boolean; write?: boolean } = {}): { abs: string; rel: string } {
     if (typeof requested !== "string" || requested.includes("\0")) {
       throw new WorkspaceError("INVALID_PATH", "Invalid path");
     }
@@ -127,6 +130,8 @@ export class Workspace {
     if (p === "") p = ".";
 
     const abs = path.resolve(this.root, p);
+    const instructions = opts.write ? path.join(this.root, "AGENTS.md") : null;
+    if (instructions && atOrBelow(instructions, abs)) this.denyInstructionsWrite();
     const canonical = this.canonicalize(abs);
     if (!this.contains(canonical)) {
       throw new WorkspaceError(
@@ -144,12 +149,31 @@ export class Workspace {
         `ACCESS_DENIED_SENSITIVE_FILE: '${rel}' matches the sensitive-file policy and cannot be read.`
       );
     }
+    if (instructions) {
+      const target = this.canonicalize(instructions);
+      if (this.contains(target) && atOrBelow(target, canonical)) this.denyInstructionsWrite();
+    }
     return { abs: canonical, rel };
   }
 
   async readFile(requested: string, opts: TextReadOptions = {}): Promise<ReadFileResult> {
     const { abs, rel } = this.resolve(requested);
     return readIndexedTextFile(abs, rel, opts);
+  }
+
+  async agentsFileInfo(): Promise<{ path: "AGENTS.md"; available: boolean; readOnly: true }> {
+    let available = false;
+    try {
+      const { abs } = this.resolve("AGENTS.md");
+      available = (await fs.promises.stat(abs)).isFile();
+    } catch {
+      // Only inspect this workspace's file; never fall back to parent/home paths.
+    }
+    return { path: "AGENTS.md", available, readOnly: true };
+  }
+
+  private denyInstructionsWrite(): never {
+    throw new WorkspaceError("ACCESS_DENIED_READ_ONLY_FILE", "The connected workspace's AGENTS.md is read-only.");
   }
 
   async listDirectory(

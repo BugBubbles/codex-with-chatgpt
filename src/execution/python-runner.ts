@@ -395,24 +395,71 @@ export function writeWorkspaceTextFile(
     );
   }
 
-  const { abs, rel } = workspace.resolve(requestedPath);
+  const { abs, rel } = workspace.resolve(requestedPath, { write: true });
   if (!rel) throw new WorkspaceError("INVALID_PATH", "Cannot overwrite the workspace root.");
 
-  const existed = fs.existsSync(abs);
-  let mode = 0o644;
-  if (existed) {
-    const stat = fs.statSync(abs);
-    if (!stat.isFile()) throw new WorkspaceError("NOT_A_FILE", `Not a regular file: ${rel}`);
-    mode = stat.mode & 0o777;
-  }
-
-  fs.mkdirSync(path.dirname(abs), { recursive: true, mode: 0o700 });
-  const temp = path.join(path.dirname(abs), `.c2c-python-write-${randomBytes(8).toString("hex")}.tmp`);
+  let parentFd: number | undefined;
+  let directory = path.dirname(abs);
+  let existed = false;
+  let temp: string | undefined;
+  let ownsTemp = false;
   try {
-    fs.writeFileSync(temp, content, { encoding: "utf8", mode });
-    fs.renameSync(temp, abs);
+    if (process.platform === "linux") {
+      // O_PATH pins each directory without requiring read permission. Walking
+      // through pinned descriptors and refusing new symlinks prevents another
+      // execution from redirecting this host-side write after resolveWritable.
+      const directoryFlags = 0x200000 | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW;
+      parentFd = fs.openSync(workspace.root, directoryFlags);
+      const components = path.relative(workspace.root, directory).split(path.sep).filter(Boolean);
+      for (const component of components) {
+        const next = `/proc/self/fd/${parentFd}/${component}`;
+        let nextFd: number;
+        try {
+          nextFd = fs.openSync(next, directoryFlags);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          try {
+            fs.mkdirSync(next, { mode: 0o700 });
+          } catch (mkdirError) {
+            if ((mkdirError as NodeJS.ErrnoException).code !== "EEXIST") throw mkdirError;
+          }
+          nextFd = fs.openSync(next, directoryFlags);
+        }
+        fs.closeSync(parentFd);
+        parentFd = nextFd;
+      }
+      directory = `/proc/self/fd/${parentFd}`;
+      const pinnedParent = fs.realpathSync.native(directory);
+      if (pinnedParent !== path.dirname(abs)) {
+        workspace.resolve(path.join(pinnedParent, path.basename(abs)), { write: true });
+      }
+    } else {
+      fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+    }
+
+    const destination = path.join(directory, path.basename(abs));
+    existed = fs.existsSync(destination);
+    let mode = 0o644;
+    if (existed) {
+      const stat = fs.statSync(destination);
+      if (!stat.isFile()) throw new WorkspaceError("NOT_A_FILE", `Not a regular file: ${rel}`);
+      mode = stat.mode & 0o777;
+    }
+    temp = path.join(directory, `.c2c-python-write-${randomBytes(8).toString("hex")}.tmp`);
+    const tempFd = fs.openSync(temp, "wx", mode);
+    ownsTemp = true;
+    try {
+      fs.writeFileSync(tempFd, content, "utf8");
+    } finally {
+      fs.closeSync(tempFd);
+    }
+    fs.renameSync(temp, destination);
   } finally {
-    fs.rmSync(temp, { force: true });
+    try {
+      if (temp && ownsTemp) fs.rmSync(temp, { force: true });
+    } finally {
+      if (parentFd !== undefined) fs.closeSync(parentFd);
+    }
   }
 
   return {

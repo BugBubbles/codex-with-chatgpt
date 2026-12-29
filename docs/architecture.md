@@ -84,3 +84,9 @@ Git commands and hardware probes run asynchronously. Paginated Git patches share
 ## Why not Bubblewrap here?
 
 Bubblewrap normally depends on user-namespace/UID-map behavior that can be disabled by site policy even when `unprivileged_userns_clone` appears enabled. This branch instead uses Landlock and seccomp directly, both applied by the unprivileged child itself, so it does not require administrator installation or subordinate UID/GID mappings.
+
+## Root instructions file
+
+`workspace_info` text response (`agentsMd`) reports only the connected root AGENTS.md. It is readable project guidance and cannot override user instructions or permissions. File writes reject the protected path and its canonical aliases. Python bootstrapping forks a trusted filesystem supervisor before installing the worker sandbox: the supervisor mediates opens and namespace mutations, protects the root instructions file and its aliases, and rejects AGENTS.md reads outside the workspace even in otherwise readable runtime directories. Ordinary file operations use pinned kernel path resolution; alias resolution is only performed when necessary to avoid repeated NFS metadata walks. The supervisor validates notification ids, transfers approved descriptors atomically, bounds receive waits, and cleans up its execution descendants on completion.
+
+The direct `python_write_file` path also uses pinned directory descriptors on Linux, refuses symlinks introduced during traversal, and exclusively creates its temporary output before renaming it. The `agentsMd` hint is included as a separate text block in the `workspace_info` response; its existing JSON text, structured output and schema stay unchanged for existing connectors.

@@ -1,9 +1,13 @@
+import { PYTHON_FILESYSTEM_GUARD } from "./python-filesystem-guard.js";
+
 export const PYTHON_SANDBOX_BOOTSTRAP = String.raw`
 import errno
 import json
 import os
 import platform
 import sys
+
+${PYTHON_FILESYSTEM_GUARD}
 
 FAIL_EXIT = 125
 
@@ -343,6 +347,7 @@ if runtime_prefix:
 for candidate in sorted(read_paths):
     add_path_rule(candidate, FS_READ)
 
+protected_read_paths = set(read_paths)
 for candidate in (
     "/etc/ld.so.cache",
     "/etc/localtime",
@@ -355,6 +360,8 @@ for candidate in (
         if candidate == "/dev/null":
             access |= ACCESS_WRITE_FILE
         add_path_rule(candidate, access)
+        protected_read_paths.add(os.path.realpath(candidate))
+protect_workspace_instructions(workspace, protected_read_paths, os.path.realpath("/dev/null"))
 
 if libc.syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset_fd, 0) != 0:
     err = ctypes.get_errno()
@@ -416,7 +423,24 @@ instructions = [
     SockFilter(BPF_JMP_JEQ_K, 1, 0, AUDIT_ARCH_X86_64),
     SockFilter(BPF_RET_K, 0, 0, SECCOMP_RET_KILL_PROCESS),
     SockFilter(BPF_LD_W_ABS, 0, 0, 0),
+    # x32 syscall numbers must not bypass the x86_64 syscall policy.
+    SockFilter(0x45, 0, 1, 0x40000000),
+    SockFilter(BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO | errno.ENOSYS),
+    # New pathname/metadata APIs need an explicit policy before use.
+    SockFilter(0x35, 0, 1, 451),
+    SockFilter(BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO | errno.ENOSYS),
 ]
+# A read-only FD must not become a metadata-write bypass via filesystem ioctls.
+# Keep the terminal/read-count and per-FD controls used by Python file objects.
+ioctl_filter = [SockFilter(BPF_LD_W_ABS, 0, 0, 24)]
+for command in (0x5401, 0x5413, 0x541B, 0x5421, 0x5450, 0x5451, 0x80086601, 0x80087601):
+    ioctl_filter.extend([
+        SockFilter(BPF_JMP_JEQ_K, 0, 1, command),
+        SockFilter(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW),
+    ])
+ioctl_filter.append(SockFilter(BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO | errno.EPERM))
+instructions.append(SockFilter(BPF_JMP_JEQ_K, 0, len(ioctl_filter), 16))
+instructions.extend(ioctl_filter)
 for syscall_number in sorted(denied_syscalls):
     instructions.append(SockFilter(BPF_JMP_JEQ_K, 0, 1, syscall_number))
     instructions.append(SockFilter(BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO | errno.EPERM))

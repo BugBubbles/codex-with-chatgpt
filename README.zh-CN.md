@@ -2,6 +2,8 @@
 
 > ChatGPT 负责分析并生成 Python，本地 Bridge 只在严格、失败即关闭（fail-closed）的 Linux 沙箱中执行。
 
+连接工作目录根部的 AGENTS.md 可通过 `read_file` 读取，`workspace_info` 的文本响应字段 `agentsMd` 会报告它是否可用。文件写入和 Python 执行均不能创建、修改、删除或替换它。程序不会回退读取用户目录、父目录或系统目录中的 AGENTS.md；子目录中的同名文件仍按普通文件处理。
+
 `python` 分支保留 OAuth、Tunnel、workspace 读取/Git 工具和直接 Python 写入能力，并将 `python_execute` 限制在 Landlock + seccomp + `no_new_privs` + rlimit 的非 root 严格沙箱中。
 
 ## MCP 工具
@@ -78,7 +80,7 @@ bootstrap 自身使用 `python -I -S` 启动，因此 workspace 或用户目录�
 
 ## 一个必须明确的剩余边界
 
-`python_execute` 把**整个 connected workspace 当作可读写信任边界**。Landlock ABI 4 无法在允许一个目录可写的同时，再从其中减去单独的敏感子文件。因此，与 `read_file` / `python_write_file` 不同，任意 Python 可以读取或修改 workspace 中已经存在的文件；如果 workspace 本身放了 `.env`，Python 也能看到它。
+`python_execute` 把 **connected workspace 当作可读写信任边界**，根部 AGENTS.md 由文件操作监督进程单独保持只读。Landlock ABI 4 无法在允许一个目录可写的同时，再从其中减去单独的敏感子文件。因此，与 `read_file` / `python_write_file` 不同，任意 Python 可以读取或修改 workspace 中除根部 AGENTS.md 外已经存在的文件；如果 workspace 本身放了 `.env`，Python 也能看到它。
 
 因此，不希望模型生成的 Python 接触到的密钥，应放在 connected workspace 之外。这个沙箱主要隔离的是用户主目录其余部分、其他项目、网络和同 UID 的其他进程。
 
