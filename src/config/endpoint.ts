@@ -8,12 +8,20 @@ export const CHATGPT_CREATE_CONNECTOR_URL =
 
 export const DEFAULT_CONNECTOR_NAME = "Codex with ChatGPT";
 
+export interface ConnectorEndpoint {
+  id: string;
+  name: string;
+  mcpUrl: string;
+  connectorName: string;
+}
+
 export interface LastEndpoint {
   workspaceId: string;
   port: number;
   publicUrl: string | null;
-  mcpUrl: string | null;
+  mcpUrl?: string | null;
   connectorName?: string;
+  connectors?: ConnectorEndpoint[];
   savedAt: string;
 }
 
@@ -32,19 +40,31 @@ export function writeLastEndpoint(endpoint: Omit<LastEndpoint, "savedAt">): Last
 }
 
 export function normalizePublicUrl(url: string): string {
-  return url.trim().replace(/\/+$/, "").toLowerCase();
+  const parsed = new URL(url.trim());
+  parsed.hash = "";
+  const pathname = parsed.pathname.replace(/\/+$/, "");
+  return `${parsed.protocol}//${parsed.host.toLowerCase()}${pathname}${parsed.search}`;
 }
 
 export function mcpUrlFromPublic(publicUrl: string | null | undefined): string | null {
   if (!publicUrl) return null;
-  const base = normalizePublicUrl(publicUrl).replace(/\/mcp$/, "");
-  return `${base}/mcp`;
+  const base = new URL(publicUrl.trim());
+  base.hash = "";
+  base.search = "";
+  const pathname = base.pathname.replace(/\/+$/, "").replace(/\/mcp$/, "");
+  return `${base.origin.toLowerCase()}${pathname}/mcp`;
 }
 
-/** What the Skill should do to THIS workspace's ChatGPT connector.
- *  `update` means the public address changed: Delete the old connector
- *  in ChatGPT, then create it again. Never click Reconnect (the old
- *  URL is dead and hangs on "This site cannot be reached"). */
+export function mcpUrlForServer(publicUrl: string | null | undefined, serverId: string): string | null {
+  if (!publicUrl) return null;
+  const base = new URL(publicUrl.trim());
+  base.hash = "";
+  base.search = "";
+  const pathname = base.pathname.replace(/\/+$/, "");
+  return `${base.origin.toLowerCase()}${pathname}/mcp/${encodeURIComponent(serverId)}`;
+}
+
+/** Classifies whether a connector URL must be created or updated. */
 export function connectorAction(
   previousMcpUrl: string | null | undefined,
   nextMcpUrl: string | null | undefined
@@ -54,16 +74,19 @@ export function connectorAction(
   return normalizePublicUrl(previousMcpUrl) === normalizePublicUrl(nextMcpUrl) ? "none" : "update";
 }
 
-export function sanitizeConnectorLabel(name: string, workspaceId: string): string {
+function cleanLabel(name: string, fallback: string): string {
   const cleaned = name.replace(/[^\p{L}\p{N}._\- ]+/gu, "").replace(/\s+/g, " ").trim();
-  return cleaned.slice(0, 40) || workspaceId.slice(0, 6);
+  return cleaned.slice(0, 40) || fallback;
 }
 
-/**
- * Same workspace keeps one connector title forever.
- * A workspace already recorded without a title stays on the original
- * "Codex with ChatGPT" name. A new workspace gets a distinct title.
- */
+export function sanitizeConnectorLabel(name: string, workspaceId: string): string {
+  return cleanLabel(name, workspaceId.slice(0, 6));
+}
+
+export function connectorNameForServer(name: string): string {
+  return cleanLabel(name, "local-mcp");
+}
+
 export function connectorNameFor(opts: {
   workspaceName: string;
   workspaceId: string;

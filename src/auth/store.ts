@@ -1,7 +1,20 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import fs from "node:fs";
 import path from "node:path";
-import { ensureDir, getStateDir, readJsonIfExists, writeSecureJson } from "../config/paths.js";
+import { readJsonIfExists, stateSubdir, writeSecureJson } from "../config/paths.js";
+
+export const WORKSPACE_SCOPES = [
+  "workspace.read",
+  "workspace.search",
+  "git.read",
+  "execution.read",
+  "execution.write",
+  "offline_access",
+] as const;
+
+export const LOCAL_MCP_SCOPES = [
+  "mcp.tools",
+  "offline_access",
+] as const;
 
 export const SUPPORTED_SCOPES = [
   "workspace.read",
@@ -9,6 +22,7 @@ export const SUPPORTED_SCOPES = [
   "git.read",
   "execution.read",
   "execution.write",
+  "mcp.tools",
   "offline_access",
 ] as const;
 
@@ -39,8 +53,10 @@ export interface TokenRecord {
   clientId: string;
   workspaceId: string;
   scopes: string[];
+  resource?: string;
   issuedAt: number;
-  expiresAt: number;
+  /** null means the token remains valid until explicitly revoked. */
+  expiresAt: number | null;
   revoked: boolean;
 }
 
@@ -53,9 +69,11 @@ export type VerifyTokenResult =
   | { ok: true; record: TokenRecord }
   | { ok: false; reason: "unknown" | "expired" | "revoked" | "wrong_kind" };
 
-const ACCESS_TOKEN_TTL_MS = 60 * 60 * 1000; // 1 hour
-const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const AUTH_CODE_TTL_MS = 5 * 60 * 1000;
+
+function isUnexpired(token: TokenRecord, now: number): boolean {
+  return token.expiresAt === null || token.expiresAt > now;
+}
 
 function sha256hex(value: string): string {
   return createHash("sha256").update(value).digest("hex");
@@ -77,18 +95,35 @@ export function safeEqual(a: string, b: string): boolean {
   return timingSafeEqual(bufA, bufB);
 }
 
+/**
+ * Parse and validate an OAuth `scope` parameter against an allowed scope list.
+ * Returns null if any requested scope is unsupported.
+ */
+export function resolveScopes(
+  requested: string | undefined,
+  allowedScopes: readonly string[] = SUPPORTED_SCOPES
+): string[] | null {
+  const asked = requested?.split(/[\s+]+/).filter(Boolean) ?? [];
+  if (asked.length === 0) return [...allowedScopes];
+  const allowed = new Set(allowedScopes);
+  if (asked.some((scope) => !allowed.has(scope))) return null;
+  return [...new Set(asked)];
+}
+
 export class AuthStore {
   private clients = new Map<string, ClientRegistration>();
   private tokens = new Map<string, TokenRecord>();
   private authCodes = new Map<string, AuthorizationCodeRecord>();
   private readonly file: string;
+  /** Non-expiring by default unless a finite TTL is configured. */
+  private readonly accessTokenTtlMs: number | null;
 
   constructor(
     readonly workspaceId: string,
-    opts: { file?: string } = {}
+    opts: { file?: string; accessTokenTtlMs?: number | null } = {}
   ) {
-    this.file =
-      opts.file ?? path.join(ensureDir(path.join(getStateDir(), "auth")), `${workspaceId}.json`);
+    this.accessTokenTtlMs = opts.accessTokenTtlMs ?? null;
+    this.file = opts.file ?? path.join(stateSubdir("auth"), `${workspaceId}.json`);
     this.load();
   }
 
@@ -98,7 +133,7 @@ export class AuthStore {
     const now = Date.now();
     for (const client of data.clients ?? []) this.clients.set(client.clientId, client);
     for (const token of data.tokens ?? []) {
-      if (!token.revoked && token.expiresAt > now) this.tokens.set(token.hash, token);
+      if (!token.revoked && isUnexpired(token, now)) this.tokens.set(token.hash, token);
     }
   }
 
@@ -106,7 +141,7 @@ export class AuthStore {
     const now = Date.now();
     const state: PersistedAuthState = {
       clients: [...this.clients.values()],
-      tokens: [...this.tokens.values()].filter((t) => !t.revoked && t.expiresAt > now),
+      tokens: [...this.tokens.values()].filter((t) => !t.revoked && isUnexpired(t, now)),
     };
     writeSecureJson(this.file, state);
   }
@@ -159,8 +194,7 @@ export class AuthStore {
     const record = this.authCodes.get(code);
     if (!record) return null;
     this.authCodes.delete(code);
-    if (Date.now() > record.expiresAt) return null;
-    return record;
+    return Date.now() > record.expiresAt ? null : record;
   }
 
   // ---- Tokens -------------------------------------------------------------
@@ -169,43 +203,38 @@ export class AuthStore {
     clientId: string;
     scopes: string[];
     workspaceId?: string;
-    accessTtlMs?: number;
-  }): { accessToken: string; refreshToken: string | null; expiresIn: number; scopes: string[] } {
+    resource?: string;
+    accessTtlMs?: number | null;
+  }): { accessToken: string; refreshToken: string | null; expiresIn: number | null; scopes: string[] } {
     const now = Date.now();
     const workspaceId = input.workspaceId ?? this.workspaceId;
-    const accessTtl = input.accessTtlMs ?? ACCESS_TOKEN_TTL_MS;
+    const accessTtl = input.accessTtlMs === undefined ? this.accessTokenTtlMs : input.accessTtlMs;
+    const expiresAt = accessTtl === null ? null : now + accessTtl;
 
-    const accessToken = newToken("c2c_at");
-    this.tokens.set(sha256hex(accessToken), {
-      hash: sha256hex(accessToken),
-      kind: "access",
-      clientId: input.clientId,
-      workspaceId,
-      scopes: input.scopes,
-      issuedAt: now,
-      expiresAt: now + accessTtl,
-      revoked: false,
-    });
-
-    let refreshToken: string | null = null;
-    if (input.scopes.includes("offline_access")) {
-      refreshToken = newToken("c2c_rt");
-      this.tokens.set(sha256hex(refreshToken), {
-        hash: sha256hex(refreshToken),
-        kind: "refresh",
+    const addToken = (kind: "access" | "refresh", prefix: string): string => {
+      const value = newToken(prefix);
+      const hash = sha256hex(value);
+      this.tokens.set(hash, {
+        hash,
+        kind,
         clientId: input.clientId,
         workspaceId,
         scopes: input.scopes,
+        ...(input.resource ? { resource: input.resource } : {}),
         issuedAt: now,
-        expiresAt: now + REFRESH_TOKEN_TTL_MS,
+        expiresAt,
         revoked: false,
       });
-    }
+      return value;
+    };
+
+    const accessToken = addToken("access", "c2c_at");
+    const refreshToken = input.scopes.includes("offline_access") ? addToken("refresh", "c2c_rt") : null;
     this.save();
     return {
       accessToken,
       refreshToken,
-      expiresIn: Math.floor(accessTtl / 1000),
+      expiresIn: accessTtl === null ? null : Math.floor(accessTtl / 1000),
       scopes: input.scopes,
     };
   }
@@ -215,7 +244,7 @@ export class AuthStore {
     if (!record) return { ok: false, reason: "unknown" };
     if (record.kind !== "access") return { ok: false, reason: "wrong_kind" };
     if (record.revoked) return { ok: false, reason: "revoked" };
-    if (Date.now() > record.expiresAt) return { ok: false, reason: "expired" };
+    if (!isUnexpired(record, Date.now())) return { ok: false, reason: "expired" };
     return { ok: true, record };
   }
 
@@ -225,9 +254,9 @@ export class AuthStore {
     clientId: string
   ): { ok: true; tokens: ReturnType<AuthStore["issueTokens"]> } | { ok: false; reason: string } {
     const record = this.tokens.get(sha256hex(refreshToken));
-    if (!record || record.kind !== "refresh") return { ok: false, reason: "invalid_grant" };
-    if (record.revoked) return { ok: false, reason: "invalid_grant" };
-    if (Date.now() > record.expiresAt) return { ok: false, reason: "invalid_grant" };
+    if (!record || record.kind !== "refresh" || record.revoked || !isUnexpired(record, Date.now())) {
+      return { ok: false, reason: "invalid_grant" };
+    }
     if (record.clientId !== clientId) return { ok: false, reason: "invalid_client" };
     record.revoked = true;
     this.tokens.delete(record.hash);
@@ -235,6 +264,7 @@ export class AuthStore {
       clientId,
       scopes: record.scopes,
       workspaceId: record.workspaceId,
+      resource: record.resource,
     });
     return { ok: true, tokens };
   }
@@ -260,19 +290,4 @@ export class AuthStore {
   tokenCount(): number {
     return this.tokens.size;
   }
-
-  static deleteStateFile(workspaceId: string): void {
-    const file = path.join(getStateDir(), "auth", `${workspaceId}.json`);
-    try {
-      fs.rmSync(file, { force: true });
-    } catch {
-      // ignore
-    }
-  }
-}
-
-export function filterScopes(requested: string | undefined): string[] {
-  if (!requested || requested.trim() === "") return [...SUPPORTED_SCOPES];
-  const asked = requested.split(/[\s+]+/).filter(Boolean);
-  return asked.filter((scope) => (SUPPORTED_SCOPES as readonly string[]).includes(scope));
 }

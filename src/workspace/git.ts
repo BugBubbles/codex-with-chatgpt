@@ -288,6 +288,10 @@ function storeDiff(key: string, state: string, full: Buffer): void {
   diffCacheBytes += bytes;
 }
 
+function emptyDiff(isRepo: boolean, mode: DiffMode): GitDiffResult {
+  return { isRepo, mode, totalBytes: 0, offset: 0, returnedBytes: 0, hasMore: false, nextOffset: null, diff: "" };
+}
+
 export async function gitDiff(target: GitTarget, opts: GitDiffOptions = {}, relPath?: string): Promise<GitDiffResult> {
   const root = typeof target === "string" ? target : target.root;
   const ignoreRules = typeof target === "object" && target.ignoreRules ? target.ignoreRules : new IgnoreRules(root);
@@ -296,7 +300,7 @@ export async function gitDiff(target: GitTarget, opts: GitDiffOptions = {}, relP
   const maxBytes = Math.min(256 * 1024, Math.max(1024, Math.floor(opts.maxBytes ?? 64 * 1024)));
   const key = JSON.stringify([root, mode, relPath, ignoreRules.cacheKey]);
   const prepared = await prepareDiff(root, ignoreRules, mode, relPath);
-  if (!prepared) return { isRepo: false, mode, totalBytes: 0, offset: 0, returnedBytes: 0, hasMore: false, nextOffset: null, diff: "" };
+  if (!prepared) return emptyDiff(false, mode);
   const { state } = prepared;
   const cached = diffSnapshots.get(key);
   let full: Buffer | null;
@@ -320,7 +324,7 @@ export async function gitDiff(target: GitTarget, opts: GitDiffOptions = {}, relP
       if (pendingDiffs.get(key) === building) pendingDiffs.delete(key);
     }
   }
-  if (!full) return { isRepo: false, mode, totalBytes: 0, offset: 0, returnedBytes: 0, hasMore: false, nextOffset: null, diff: "" };
+  if (!full) return emptyDiff(false, mode);
   let end = Math.min(full.length, offset + maxBytes);
   if (end < full.length) {
     while (end > offset && (full[end] & 0xc0) === 0x80) end--;

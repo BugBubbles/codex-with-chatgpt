@@ -140,9 +140,6 @@ export class Workspace {
       );
     }
     const rel = path.relative(this.root, canonical).split(path.sep).join("/");
-    if (rel.startsWith("..")) {
-      throw new WorkspaceError("PATH_OUTSIDE_WORKSPACE", `Path resolves outside the connected workspace: ${requested}`);
-    }
     if (!opts.allowSensitive && rel !== "" && this.ignoreRules.isSensitive(rel)) {
       throw new WorkspaceError(
         "ACCESS_DENIED_SENSITIVE_FILE",

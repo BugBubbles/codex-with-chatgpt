@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { ensureDir, getStateDir, readJsonIfExists, writeSecureJson } from "../config/paths.js";
+import { readJsonIfExists, stateSubdir, writeSecureJson } from "../config/paths.js";
 import { SERVICE_NAME, VERSION } from "../version.js";
 
 /**
@@ -21,7 +21,7 @@ export interface RuntimeState {
 }
 
 export function runtimeFile(workspaceId: string): string {
-  return path.join(ensureDir(path.join(getStateDir(), "runtime")), `${workspaceId}.json`);
+  return path.join(stateSubdir("runtime"), `${workspaceId}.json`);
 }
 
 export function writeRuntimeState(state: RuntimeState): void {
@@ -53,10 +53,9 @@ export async function probeBridge(
   timeoutMs = 2000
 ): Promise<HealthPayload | null> {
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    const response = await fetch(`http://127.0.0.1:${port}/health`, { signal: controller.signal });
-    clearTimeout(timer);
+    const response = await fetch(`http://127.0.0.1:${port}/health`, {
+      signal: AbortSignal.timeout(timeoutMs),
+    });
     if (!response.ok) return null;
     const body = (await response.json()) as HealthPayload;
     if (body.service !== SERVICE_NAME) return null;

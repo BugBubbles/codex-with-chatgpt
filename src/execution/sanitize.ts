@@ -5,7 +5,6 @@ export const MAX_OUTPUT_LINES = 200;
 
 const HARD_REJECT: RegExp[] = [
   /-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----/,
-  /-----BEGIN OPENSSH PRIVATE KEY-----/,
   /-----BEGIN PGP PRIVATE KEY BLOCK-----/,
 ];
 
@@ -33,7 +32,7 @@ function redactHomePaths(text: string): string {
 function applyExtraRedact(text: string): string {
   let out = text;
   for (const pattern of EXTRA_REDACT) {
-    out = out.replace(pattern, (match, prefix) =>
+    out = out.replace(pattern, (_match, prefix) =>
       typeof prefix === "string" ? `${prefix}[REDACTED]` : "[REDACTED]"
     );
   }

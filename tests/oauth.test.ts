@@ -1,30 +1,71 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
-import path from "node:path";
+import express from "express";
+import type { Server } from "node:http";
 import { startBridge, type Bridge } from "../src/bridge/server.js";
 import { makeTmpDir, cleanup, write, isolateStateDir, pkceVerifierAndChallenge } from "./helpers.js";
 
 let root: string;
+let stateDir: string;
 let bridge: Bridge;
 let base: string;
+let mcpServer: Server;
+let upstreamEndpoint = "";
+const serviceId = "oauth-test";
+let resource = "";
 
 const REDIRECT_URI = "http://127.0.0.1:19999/callback";
 
 beforeAll(async () => {
-  isolateStateDir();
+  stateDir = isolateStateDir();
   root = makeTmpDir("oauth-ws");
   write(root, "hello.txt", "hello oauth\n");
+  const app = express();
+  app.use(express.json());
+  app.post("/mcp", (req, res) => {
+    const body = req.body as { id?: unknown; method?: string };
+    if (body.method === "initialize") {
+      res.json({
+        jsonrpc: "2.0",
+        id: body.id,
+        result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: serviceId, version: "1.0.0" } },
+      });
+    } else if (body.method === "notifications/initialized" || body.method === "notifications/cancelled") {
+      res.status(202).end();
+    } else if (body.method === "tools/list") {
+      res.json({ jsonrpc: "2.0", id: body.id, result: { tools: [] } });
+    } else if (body.method === "ping") {
+      res.json({ jsonrpc: "2.0", id: body.id, result: {} });
+    } else {
+      res.json({ jsonrpc: "2.0", id: body.id ?? null, error: { code: -32601, message: "Method not found" } });
+    }
+  });
+  mcpServer = await new Promise<Server>((resolve) => {
+    const server = app.listen(0, "127.0.0.1", () => resolve(server));
+  });
+  const address = mcpServer.address();
+  if (!address || typeof address === "string") throw new Error("fake MCP server failed to bind");
+  upstreamEndpoint = `http://127.0.0.1:${address.port}/mcp`;
   bridge = await startBridge({
     workspaceRoot: root,
     port: 0,
     persistRuntime: false,
-    authStoreFile: path.join(makeTmpDir("auth"), "store.json"),
+    localMcpDiscovery: {
+      autoDiscover: false,
+      servers: [{ name: serviceId, endpoint: upstreamEndpoint }],
+    },
   });
   base = bridge.localBaseUrl();
+  resource = `${base}/mcp/${serviceId}`;
 });
 
 afterAll(async () => {
-  await bridge.close();
-  cleanup(root);
+  try {
+    await bridge?.close();
+    if (mcpServer) await new Promise<void>((resolve) => mcpServer.close(() => resolve()));
+  } finally {
+    cleanup(root);
+    cleanup(stateDir);
+  }
 });
 
 async function registerClient(): Promise<string> {
@@ -51,7 +92,8 @@ async function authorizeWithPairing(
   authorizeUrl.searchParams.set("state", state);
   authorizeUrl.searchParams.set("code_challenge", challenge);
   authorizeUrl.searchParams.set("code_challenge_method", "S256");
-  authorizeUrl.searchParams.set("scope", "workspace.read workspace.search git.read execution.read offline_access");
+  authorizeUrl.searchParams.set("scope", "mcp.tools offline_access");
+  authorizeUrl.searchParams.set("resource", resource);
 
   const pageResponse = await fetch(authorizeUrl, { redirect: "manual" });
   const html = await pageResponse.text();
@@ -92,13 +134,22 @@ async function exchangeToken(
 }
 
 describe("discovery metadata", () => {
-  it("serves protected resource metadata", async () => {
-    const response = await fetch(`${base}/.well-known/oauth-protected-resource/mcp`);
+  it("serves protected resource metadata for workspace and local MCP services", async () => {
+    const wsRes = await fetch(`${base}/.well-known/oauth-protected-resource/mcp`);
+    expect(wsRes.status).toBe(200);
+    const wsBody = (await wsRes.json()) as { resource: string; authorization_servers: string[]; scopes_supported: string[] };
+    expect(wsBody.resource).toBe(`${base}/mcp`);
+    expect(wsBody.authorization_servers.length).toBe(1);
+    expect(wsBody.scopes_supported).toContain("execution.write");
+    expect(wsBody.scopes_supported).not.toContain("mcp.tools");
+
+    const response = await fetch(`${base}/.well-known/oauth-protected-resource/mcp/${serviceId}`);
     expect(response.status).toBe(200);
-    const body = (await response.json()) as { resource: string; authorization_servers: string[]; scopes_supported: string[] };
-    expect(body.resource).toContain("/mcp");
+    const body = (await response.json()) as { resource: string; resource_name: string; authorization_servers: string[]; scopes_supported: string[] };
+    expect(body.resource).toBe(resource);
+    expect(body.resource_name).toBe(serviceId);
     expect(body.authorization_servers.length).toBe(1);
-    expect(body.scopes_supported).toContain("execution.write");
+    expect(body.scopes_supported).toEqual(["mcp.tools", "offline_access"]);
   });
 
   it("serves authorization server metadata with PKCE S256", async () => {
@@ -107,7 +158,7 @@ describe("discovery metadata", () => {
     expect(body.code_challenge_methods_supported).toEqual(["S256"]);
     expect(body.grant_types_supported).toEqual(["authorization_code", "refresh_token"]);
     expect(body.registration_endpoint).toContain("/oauth/register");
-    expect(body.scopes_supported).toEqual(expect.arrayContaining(["execution.read", "execution.write"]));
+    expect(body.scopes_supported).toEqual(expect.arrayContaining(["workspace.read", "execution.write", "mcp.tools", "offline_access"]));
   });
 });
 
@@ -115,7 +166,7 @@ describe("authorization + token flow", () => {
   it("completes the full pairing + PKCE flow and calls MCP", async () => {
     const clientId = await registerClient();
     const { verifier, challenge } = pkceVerifierAndChallenge();
-    const pairing = bridge.pairing.create();
+    const pairing = bridge.pairing.create(serviceId);
     const { code, location } = await authorizeWithPairing(clientId, challenge, pairing.code);
     expect(code).toBeTruthy();
     expect(location).toContain("state=st-123");
@@ -127,7 +178,7 @@ describe("authorization + token flow", () => {
     expect(token.body.token_type).toBe("Bearer");
 
     // authorized MCP request
-    const mcpResponse = await fetch(`${base}/mcp`, {
+    const mcpResponse = await fetch(resource, {
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -147,7 +198,7 @@ describe("authorization + token flow", () => {
   it("rejects a wrong pairing code", async () => {
     const clientId = await registerClient();
     const { challenge } = pkceVerifierAndChallenge();
-    bridge.pairing.create();
+    bridge.pairing.create(serviceId);
     const result = await authorizeWithPairing(clientId, challenge, "AAAA-AAAA");
     expect(result.code).toBeNull();
     expect(result.status).toBe(401);
@@ -161,7 +212,10 @@ describe("authorization + token flow", () => {
       workspaceRoot: xssWorkspaceRoot,
       port: 0,
       persistRuntime: false,
-      authStoreFile: path.join(makeTmpDir("auth-html"), "store.json"),
+      localMcpDiscovery: {
+        autoDiscover: false,
+        servers: [{ name: serviceId, endpoint: upstreamEndpoint }],
+      },
     });
 
     try {
@@ -181,6 +235,7 @@ describe("authorization + token flow", () => {
       authorizeUrl.searchParams.set("response_type", "code");
       authorizeUrl.searchParams.set("code_challenge", challenge);
       authorizeUrl.searchParams.set("code_challenge_method", "S256");
+      authorizeUrl.searchParams.set("resource", `${xssBase}/mcp/${serviceId}`);
 
       const response = await fetch(authorizeUrl, { redirect: "manual" });
       expect(response.status).toBe(200);
@@ -203,6 +258,7 @@ describe("authorization + token flow", () => {
     authorizeUrl.searchParams.set("response_type", "code");
     authorizeUrl.searchParams.set("code_challenge", challenge);
     authorizeUrl.searchParams.set("code_challenge_method", "S256");
+    authorizeUrl.searchParams.set("resource", resource);
 
     const response = await fetch(authorizeUrl, { redirect: "manual" });
     expect(response.status).toBe(200);
@@ -218,7 +274,7 @@ describe("authorization + token flow", () => {
   it("rejects PKCE verifier mismatch", async () => {
     const clientId = await registerClient();
     const { challenge } = pkceVerifierAndChallenge();
-    const pairing = bridge.pairing.create();
+    const pairing = bridge.pairing.create(serviceId);
     const { code } = await authorizeWithPairing(clientId, challenge, pairing.code);
     const token = await exchangeToken(clientId, code!, "wrong-verifier-wrong-verifier-wrong");
     expect(token.status).toBe(400);
@@ -228,7 +284,7 @@ describe("authorization + token flow", () => {
   it("authorization codes are one-time", async () => {
     const clientId = await registerClient();
     const { verifier, challenge } = pkceVerifierAndChallenge();
-    const pairing = bridge.pairing.create();
+    const pairing = bridge.pairing.create(serviceId);
     const { code } = await authorizeWithPairing(clientId, challenge, pairing.code);
     const first = await exchangeToken(clientId, code!, verifier);
     expect(first.status).toBe(200);
@@ -246,6 +302,7 @@ describe("authorization + token flow", () => {
     authorizeUrl.searchParams.set("code_challenge", challenge);
     authorizeUrl.searchParams.set("code_challenge_method", "S256");
     authorizeUrl.searchParams.set("scope", "totally.unknown.scope");
+    authorizeUrl.searchParams.set("resource", resource);
 
     const response = await fetch(authorizeUrl, { redirect: "manual" });
     expect(response.status).toBe(302);
@@ -274,9 +331,9 @@ describe("authorization + token flow", () => {
   });
 });
 
-describe("token enforcement on /mcp", () => {
+describe("token enforcement on a service-specific MCP resource", () => {
   const mcpCall = (token?: string): Promise<Response> =>
-    fetch(`${base}/mcp`, {
+    fetch(resource, {
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -300,7 +357,8 @@ describe("token enforcement on /mcp", () => {
   it("401 with an expired token", async () => {
     const expired = bridge.authStore.issueTokens({
       clientId: "test",
-      scopes: ["workspace.read"],
+      scopes: ["mcp.tools"],
+      resource,
       accessTtlMs: -1000,
     });
     const response = await mcpCall(expired.accessToken);
@@ -310,18 +368,40 @@ describe("token enforcement on /mcp", () => {
   it("403 with a token bound to another workspace", async () => {
     const foreign = bridge.authStore.issueTokens({
       clientId: "test",
-      scopes: ["workspace.read"],
+      scopes: ["mcp.tools"],
       workspaceId: "deadbeef0000",
+      resource,
     });
     const response = await mcpCall(foreign.accessToken);
     expect(response.status).toBe(403);
   });
 
   it("401 after revocation", async () => {
-    const tokens = bridge.authStore.issueTokens({ clientId: "test", scopes: ["workspace.read"] });
+    const tokens = bridge.authStore.issueTokens({ clientId: "test", scopes: ["mcp.tools"], resource });
     expect((await mcpCall(tokens.accessToken)).status).toBe(200);
     bridge.authStore.revokeToken(tokens.accessToken);
     expect((await mcpCall(tokens.accessToken)).status).toBe(401);
+  });
+
+  it("403 when a local MCP token is used against /mcp or a workspace token against /mcp/:serverId", async () => {
+    const localToken = bridge.authStore.issueTokens({ clientId: "test", scopes: ["mcp.tools"], resource }).accessToken;
+    const onWorkspace = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        authorization: `Bearer ${localToken}`,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    });
+    expect(onWorkspace.status).toBe(403);
+
+    const workspaceToken = bridge.authStore.issueTokens({
+      clientId: "test",
+      scopes: ["workspace.read"],
+      resource: `${base}/mcp`,
+    }).accessToken;
+    expect((await mcpCall(workspaceToken)).status).toBe(403);
   });
 });
 
@@ -329,9 +409,10 @@ describe("refresh token rotation", () => {
   it("rotates refresh tokens and invalidates the old one", async () => {
     const clientId = await registerClient();
     const { verifier, challenge } = pkceVerifierAndChallenge();
-    const pairing = bridge.pairing.create();
+    const pairing = bridge.pairing.create(serviceId);
     const { code } = await authorizeWithPairing(clientId, challenge, pairing.code);
     const initial = await exchangeToken(clientId, code!, verifier);
+    expect(initial.body).not.toHaveProperty("expires_in");
 
     const refresh = async (refreshToken: string): Promise<{ status: number; body: Record<string, string> }> => {
       const response = await fetch(`${base}/oauth/token`, {
@@ -345,6 +426,18 @@ describe("refresh token rotation", () => {
     const rotated = await refresh(initial.body.refresh_token);
     expect(rotated.status).toBe(200);
     expect(rotated.body.refresh_token).not.toBe(initial.body.refresh_token);
+    expect(rotated.body).not.toHaveProperty("expires_in");
+
+    const mcpResponse = await fetch(resource, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        authorization: `Bearer ${rotated.body.access_token}`,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    });
+    expect(mcpResponse.status).toBe(200);
 
     const replayed = await refresh(initial.body.refresh_token);
     expect(replayed.status).toBe(400);

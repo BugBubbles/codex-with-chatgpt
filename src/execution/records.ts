@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import { ensureDir, getStateDir } from "../config/paths.js";
+import { stateSubdir } from "../config/paths.js";
 
 /**
  * Lightweight execution records written by local execution helpers (including
@@ -23,8 +23,7 @@ export const executionRecordSchema = z.object({
 export type ExecutionRecord = z.infer<typeof executionRecordSchema>;
 
 function recordsFile(workspaceId: string): string {
-  const dir = ensureDir(path.join(getStateDir(), "executions"));
-  return path.join(dir, `${workspaceId}.jsonl`);
+  return path.join(stateSubdir("executions"), `${workspaceId}.jsonl`);
 }
 
 export function appendExecutionRecord(workspaceId: string, record: ExecutionRecord): void {

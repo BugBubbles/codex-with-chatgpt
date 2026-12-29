@@ -4,7 +4,7 @@ import type { Logger } from "../logger/index.js";
 import { nullLogger } from "../logger/index.js";
 import { findBinary } from "./detect.js";
 import { tunnelProtocolArgs } from "./protocol.js";
-import type { TunnelDoctorReport, TunnelProvider, TunnelStatus } from "./provider.js";
+import type { TunnelProvider, TunnelStatus } from "./provider.js";
 
 const CONNECTED_RE = /registered tunnel connection/i;
 const HOSTNAME_RE = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i;
@@ -42,6 +42,7 @@ export class CloudflaredNamedTunnel implements TunnelProvider {
   private child: ChildProcess | null = null;
   private connected = false;
   private lastError: string | null = null;
+  private starting: Promise<string> | null = null;
 
   constructor(opts: CloudflaredNamedTunnelOptions) {
     const tunnelName = opts.tunnelName.trim();
@@ -63,7 +64,13 @@ export class CloudflaredNamedTunnel implements TunnelProvider {
     return `https://${this.hostname}`;
   }
 
-  async start(localPort: number): Promise<string> {
+  start(localPort: number): Promise<string> {
+    if (this.starting) return this.starting;
+    this.starting = this.startOnce(localPort).finally(() => { this.starting = null; });
+    return this.starting;
+  }
+
+  private async startOnce(localPort: number): Promise<string> {
     if (this.child && this.connected) return this.publicUrl();
     const bin = this.binary();
     if (!bin) {
@@ -150,15 +157,14 @@ export class CloudflaredNamedTunnel implements TunnelProvider {
 
   async stop(): Promise<void> {
     if (this.child) {
-      this.child.kill("SIGTERM");
+      try {
+        this.child.kill("SIGTERM");
+      } catch {
+        // Process may already have exited.
+      }
       this.child = null;
     }
     this.connected = false;
-  }
-
-  async restart(localPort: number): Promise<string> {
-    await this.stop();
-    return this.start(localPort);
   }
 
   status(): TunnelStatus {
@@ -167,26 +173,6 @@ export class CloudflaredNamedTunnel implements TunnelProvider {
       url: this.connected ? this.publicUrl() : null,
       provider: this.name,
       detail: this.lastError ?? undefined,
-    };
-  }
-
-  getPublicUrl(): string | null {
-    return this.connected ? this.publicUrl() : null;
-  }
-
-  async doctor(): Promise<TunnelDoctorReport> {
-    const bin = this.binary();
-    const problems: string[] = [];
-    if (!bin) problems.push("cloudflared binary not found");
-    if (bin && !this.child) problems.push("named tunnel process not running");
-    if (this.child && !this.connected) problems.push("named tunnel is not connected yet");
-    return {
-      provider: this.name,
-      binaryFound: bin !== null,
-      binaryPath: bin,
-      running: this.child !== null && this.connected,
-      url: this.connected ? this.publicUrl() : null,
-      problems,
     };
   }
 }

@@ -142,9 +142,11 @@ function packageMetadata(prefix: string): { packageCount: number; pythonVersion:
   let pythonFile: string | null = null;
   // Standard Conda filenames identify Python directly; retain a fallback for
   // nonstandard metadata names without reading every package on normal installs.
-  const candidates = entries.filter((name) => /^python-\d/.test(name));
-  const others = entries.filter((name) => !/^python-\d/.test(name));
-  for (const name of [...candidates, ...others]) {
+  const ordered = [
+    ...entries.filter((name) => /^python-\d/.test(name)),
+    ...entries.filter((name) => !/^python-\d/.test(name)),
+  ];
+  for (const name of ordered) {
     if (pythonVersion !== null) break;
     const file = path.join(metaDir, name);
     try {
@@ -236,32 +238,29 @@ function discoverPrefixes(): Discovery {
 
   for (const relative of KNOWN_HOME_ROOTS) roots.add(path.join(home, relative));
 
+  const registerCandidate = (candidate: string | undefined, addSelfAsRoot = false): void => {
+    if (!candidate) return;
+    addPrefix(prefixes, candidate);
+    const resolved = safeRealpath(candidate);
+    if (!resolved) return;
+    if (path.basename(path.dirname(resolved)) === "envs") {
+      roots.add(path.dirname(path.dirname(resolved)));
+    } else if (addSelfAsRoot) {
+      roots.add(resolved);
+    }
+  };
+
   for (const [key, value] of Object.entries(process.env)) {
     if ((key === "CONDA_PREFIX" || /^CONDA_PREFIX_\d+$/.test(key)) && value) {
-      addPrefix(prefixes, value);
-      const resolved = safeRealpath(value);
-      if (resolved && path.basename(path.dirname(resolved)) === "envs") {
-        roots.add(path.dirname(path.dirname(resolved)));
-      }
+      registerCandidate(value);
     }
   }
 
   const currentPrefix = prefixFromPythonCommand(configuredPythonCommand());
-  if (currentPrefix) {
-    prefixes.add(currentPrefix);
-    if (path.basename(path.dirname(currentPrefix)) === "envs") {
-      roots.add(path.dirname(path.dirname(currentPrefix)));
-    } else {
-      roots.add(currentPrefix);
-    }
-  }
+  registerCandidate(currentPrefix ?? undefined, true);
 
   for (const registered of readRegisteredPrefixes(home)) {
-    addPrefix(prefixes, registered);
-    const resolved = safeRealpath(registered);
-    if (resolved && path.basename(path.dirname(resolved)) === "envs") {
-      roots.add(path.dirname(path.dirname(resolved)));
-    }
+    registerCandidate(registered);
   }
 
   for (const root of roots) scanRoot(root, prefixes, basePrefixes);

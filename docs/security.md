@@ -1,10 +1,4 @@
-# Security Model — python branch
-
-## Goal
-
-`python_execute` must not inherit the full authority of the user account that launched the bridge. The sandbox is designed for an unprivileged Linux user and does not rely on root, Bubblewrap, Docker, user namespaces, or administrator-managed subordinate UID/GID mappings.
-
-The implementation is **fail-closed**: user Python starts only after every mandatory isolation layer reports success.
+# Security model — per-service MCP connectors
 
 ## Trust boundaries
 
