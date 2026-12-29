@@ -33,6 +33,26 @@ if not workspace or not sandbox_tmp:
 
 workspace = os.path.realpath(workspace)
 sandbox_tmp = os.path.realpath(sandbox_tmp)
+extra_workspaces = []
+raw_extra_workspaces = os.environ.get("C2C_SANDBOX_EXTRA_WORKSPACES", "").strip()
+if raw_extra_workspaces:
+    try:
+        parsed_extras = json.loads(raw_extra_workspaces)
+    except Exception as exc:
+        fail("invalid extra sandbox workspaces payload: " + repr(exc))
+    if not isinstance(parsed_extras, list):
+        fail("extra sandbox workspaces payload must be a list")
+    for item in parsed_extras:
+        if not isinstance(item, str) or not item:
+            fail("extra sandbox workspace entry must be a non-empty string")
+        extra_real = os.path.realpath(item)
+        if not os.path.isdir(extra_real):
+            fail("extra sandbox workspace directory is unavailable")
+        if extra_real not in extra_workspaces and extra_real != workspace:
+            extra_workspaces.append(extra_real)
+all_workspaces = [workspace, *extra_workspaces]
+workspace_roots_env = os.environ.get("C2C_SANDBOX_WORKSPACE_ROOTS", "").strip()
+
 runtime_prefix = os.environ.get("C2C_SANDBOX_RUNTIME_PREFIX", "").strip()
 runtime_name = os.environ.get("C2C_SANDBOX_RUNTIME_NAME", "").strip()
 if runtime_prefix:
@@ -42,13 +62,18 @@ if not os.path.isdir(workspace) or not os.path.isdir(sandbox_tmp):
 if runtime_prefix:
     if not os.path.isdir(runtime_prefix):
         fail("selected Conda runtime prefix is unavailable")
-    try:
-        overlaps_workspace = (
-            os.path.commonpath([workspace, runtime_prefix]) == workspace
-            or os.path.commonpath([runtime_prefix, workspace]) == runtime_prefix
-        )
-    except ValueError:
-        overlaps_workspace = True
+    overlaps_workspace = False
+    for ws_dir in all_workspaces:
+        try:
+            if (
+                os.path.commonpath([ws_dir, runtime_prefix]) == ws_dir
+                or os.path.commonpath([runtime_prefix, ws_dir]) == runtime_prefix
+            ):
+                overlaps_workspace = True
+                break
+        except ValueError:
+            overlaps_workspace = True
+            break
     if overlaps_workspace:
         fail("selected Conda runtime overlaps the writable workspace")
     runtime_executable = os.path.realpath(sys.executable)
@@ -71,10 +96,14 @@ if mode not in ("inline", "file"):
 inline_code = sys.stdin.read() if mode == "inline" else None
 if mode == "file":
     target = os.path.realpath(target)
-    try:
-        inside = os.path.commonpath([workspace, target]) == workspace
-    except ValueError:
-        inside = False
+    inside = False
+    for ws_dir in all_workspaces:
+        try:
+            if os.path.commonpath([ws_dir, target]) == ws_dir:
+                inside = True
+                break
+        except ValueError:
+            pass
     if not inside or not os.path.isfile(target):
         fail("python file target is outside the workspace or missing")
 
@@ -310,7 +339,8 @@ def add_path_rule(candidate, access):
 
 # Workspace and private temp are writable, but executable files, device nodes and
 # Unix sockets cannot be created/executed through the Landlock policy.
-add_path_rule(workspace, FS_WORKSPACE)
+for ws_dir in all_workspaces:
+    add_path_rule(ws_dir, FS_WORKSPACE)
 add_path_rule(sandbox_tmp, FS_WORKSPACE)
 
 read_paths = set()
@@ -318,7 +348,7 @@ for item in [*sys.path, *site_paths, *mapped_runtime_dirs]:
     if not item:
         continue
     real = os.path.realpath(item)
-    if real == workspace or real.startswith(workspace + os.sep):
+    if any(real == ws_dir or real.startswith(ws_dir + os.sep) for ws_dir in all_workspaces):
         continue
     if real == sandbox_tmp or real.startswith(sandbox_tmp + os.sep):
         continue
@@ -451,6 +481,8 @@ clean_env = {
     "NUMEXPR_NUM_THREADS": thread_value,
     "NUMEXPR_MAX_THREADS": thread_value,
 }
+if workspace_roots_env:
+    clean_env["C2C_WORKSPACE_ROOTS"] = workspace_roots_env
 if runtime_prefix:
     clean_env["CONDA_PREFIX"] = runtime_prefix
     clean_env["CONDA_DEFAULT_ENV"] = runtime_name or os.path.basename(runtime_prefix)

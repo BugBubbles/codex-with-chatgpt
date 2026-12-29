@@ -234,6 +234,11 @@ export async function startBridge(opts: BridgeOptions): Promise<Bridge> {
       workspaceId: workspace.id,
       workspaceName: workspace.name,
       workspaceRoot: workspace.root,
+      roots: workspace.allRoots.map((entry) => ({
+        name: entry.name,
+        path: entry.workspace.root,
+        isPrimary: entry.isPrimary,
+      })),
       port,
       publicUrl: publicBaseUrl,
       tunnel: tunnel.status(),

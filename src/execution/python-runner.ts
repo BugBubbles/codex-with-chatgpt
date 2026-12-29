@@ -71,6 +71,7 @@ export class PythonExecutionError extends Error {
 export interface PythonExecuteInput {
   code?: string;
   path?: string;
+  root?: string;
   args?: string[];
   timeoutSeconds?: number;
   environment?: string;
@@ -109,7 +110,7 @@ export interface PythonWriteResult {
 }
 
 function childEnvironment(
-  workspaceRoot: string,
+  workspace: Workspace,
   sandboxTmp: string,
   timeoutSeconds: number,
   environment: CondaEnvironmentInfo | null,
@@ -128,7 +129,15 @@ function childEnvironment(
   env.PYTHONDONTWRITEBYTECODE = "1";
   env.PYTHONNOUSERSITE = "1";
   env.C2C_PYTHON_EXEC = "1";
-  env.C2C_SANDBOX_WORKSPACE = workspaceRoot;
+  env.C2C_SANDBOX_WORKSPACE = workspace.root;
+  if (workspace.additionalRoots.length > 0) {
+    env.C2C_SANDBOX_EXTRA_WORKSPACES = JSON.stringify(
+      workspace.additionalRoots.map((entry) => entry.workspace.root)
+    );
+    env.C2C_SANDBOX_WORKSPACE_ROOTS = JSON.stringify(
+      Object.fromEntries(workspace.allRoots.map((entry) => [entry.name, entry.workspace.root]))
+    );
+  }
   env.C2C_SANDBOX_TMP = sandboxTmp;
   env.C2C_SANDBOX_TIMEOUT_SECONDS = String(timeoutSeconds);
   env.C2C_SANDBOX_SYSTEM_THREADS = String(threads.systemLogical);
@@ -206,11 +215,12 @@ function addSnapshotPath(
   snapshot: WorkspaceChangeSnapshot,
   workspace: Workspace,
   relPath: string,
-  statusFingerprint: string
+  statusFingerprint: string,
+  keyPrefix = ""
 ): void {
   if (!relPath || workspace.ignoreRules.isSensitive(relPath)) return;
   snapshot.set(
-    relPath,
+    keyPrefix ? `${keyPrefix}:${relPath}` : relPath,
     `${statusFingerprint}|${filesystemFingerprint(workspace, relPath)}`
   );
 }
@@ -224,7 +234,11 @@ function addSnapshotPath(
  * writes even when size/mtime are preserved. This lets us distinguish an
  * already-dirty file that Python touched again without reading large files.
  */
-async function workspaceChangeSnapshot(workspace: Workspace): Promise<WorkspaceChangeSnapshot | null> {
+async function snapshotSingleRoot(
+  snapshot: WorkspaceChangeSnapshot,
+  workspace: Workspace,
+  keyPrefix = ""
+): Promise<boolean> {
   const result = await runGit(workspace.root, [
     "status",
     "--porcelain=v2",
@@ -233,9 +247,8 @@ async function workspaceChangeSnapshot(workspace: Workspace): Promise<WorkspaceC
     "--",
     ".",
   ]);
-  if (!result.ok) return null;
+  if (!result.ok) return false;
 
-  const snapshot: WorkspaceChangeSnapshot = new Map();
   const records = result.stdout.split("\0");
   for (let index = 0; index < records.length; index += 1) {
     const record = records[index];
@@ -243,7 +256,7 @@ async function workspaceChangeSnapshot(workspace: Workspace): Promise<WorkspaceC
 
     if (record.startsWith("? ")) {
       const relPath = record.slice(2);
-      addSnapshotPath(snapshot, workspace, relPath, "?");
+      addSnapshotPath(snapshot, workspace, relPath, "?", keyPrefix);
       continue;
     }
 
@@ -252,7 +265,7 @@ async function workspaceChangeSnapshot(workspace: Workspace): Promise<WorkspaceC
     );
     if (ordinary) {
       const relPath = ordinary[8];
-      addSnapshotPath(snapshot, workspace, relPath, ordinary.slice(1, 8).join(":"));
+      addSnapshotPath(snapshot, workspace, relPath, ordinary.slice(1, 8).join(":"), keyPrefix);
       continue;
     }
 
@@ -264,8 +277,8 @@ async function workspaceChangeSnapshot(workspace: Workspace): Promise<WorkspaceC
       const origin = records[index + 1] ?? "";
       index += 1;
       const status = renamed.slice(1, 9).join(":");
-      addSnapshotPath(snapshot, workspace, destination, `rename-dest:${status}`);
-      addSnapshotPath(snapshot, workspace, origin, `rename-origin:${status}`);
+      addSnapshotPath(snapshot, workspace, destination, `rename-dest:${status}`, keyPrefix);
+      addSnapshotPath(snapshot, workspace, origin, `rename-origin:${status}`, keyPrefix);
       continue;
     }
 
@@ -274,10 +287,20 @@ async function workspaceChangeSnapshot(workspace: Workspace): Promise<WorkspaceC
     );
     if (unmerged) {
       const relPath = unmerged[10];
-      addSnapshotPath(snapshot, workspace, relPath, unmerged.slice(1, 10).join(":"));
+      addSnapshotPath(snapshot, workspace, relPath, unmerged.slice(1, 10).join(":"), keyPrefix);
     }
   }
-  return snapshot;
+  return true;
+}
+
+async function workspaceChangeSnapshot(workspace: Workspace): Promise<WorkspaceChangeSnapshot | null> {
+  const snapshot: WorkspaceChangeSnapshot = new Map();
+  let anyRepo = false;
+  for (const entry of workspace.allRoots) {
+    const ok = await snapshotSingleRoot(snapshot, entry.workspace, entry.isPrimary ? "" : entry.name);
+    if (ok) anyRepo = true;
+  }
+  return anyRepo ? snapshot : null;
 }
 
 function changedFilesSince(
@@ -447,11 +470,15 @@ export async function executePython(
   }
   if (
     environment &&
-    (pathWithin(workspace.root, environment.prefix) || pathWithin(environment.prefix, workspace.root))
+    workspace.allRoots.some(
+      (entry) =>
+        pathWithin(entry.workspace.root, environment.prefix) ||
+        pathWithin(environment.prefix, entry.workspace.root)
+    )
   ) {
     throw new PythonExecutionError(
       "INVALID_ARGUMENTS",
-      "Selected Conda environment overlaps the connected workspace and cannot be made read-only."
+      "Selected Conda environment overlaps a connected workspace root and cannot be made read-only."
     );
   }
 
@@ -473,7 +500,8 @@ export async function executePython(
       ? `conda:${environment.name}/${environment.id} python <strict-sandbox> -c <inline-python>`
       : `${command} <strict-sandbox> -c <inline-python>`;
   } else {
-    const resolved = workspace.resolve(input.path!);
+    const targetWorkspace = workspace.getRoot(input.root);
+    const resolved = targetWorkspace.resolve(input.path!);
     if (path.extname(resolved.rel).toLowerCase() !== ".py") {
       throw new PythonExecutionError("INVALID_ARGUMENTS", "Python file execution requires a .py path.");
     }
@@ -486,9 +514,10 @@ export async function executePython(
     if (!stat.isFile()) throw new WorkspaceError("NOT_A_FILE", `Not a regular file: ${resolved.rel}`);
     mode = "file";
     target = resolved.abs;
+    const displayPath = targetWorkspace === workspace ? resolved.rel : `${input.root}:${resolved.rel}`;
     commandLabel = environment
-      ? `conda:${environment.name}/${environment.id} python <strict-sandbox> ${resolved.rel}`
-      : `${command} <strict-sandbox> ${resolved.rel}`;
+      ? `conda:${environment.name}/${environment.id} python <strict-sandbox> ${displayPath}`
+      : `${command} <strict-sandbox> ${displayPath}`;
   }
 
   const executionId = `py_exec_${randomBytes(8).toString("hex")}`;
@@ -514,7 +543,7 @@ export async function executePython(
     try {
       child = spawn(command, argv, {
         cwd: workspace.root,
-        env: childEnvironment(workspace.root, sandboxTemp, timeoutSeconds, environment, threads),
+        env: childEnvironment(workspace, sandboxTemp, timeoutSeconds, environment, threads),
         stdio: ["pipe", "pipe", "pipe", "pipe"],
         windowsHide: true,
         detached: process.platform !== "win32",

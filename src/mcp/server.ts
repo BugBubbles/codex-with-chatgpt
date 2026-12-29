@@ -58,10 +58,18 @@ const gitIdentityOutputSchema = z.object({
   dirty: z.boolean(),
 });
 
+const workspaceRootInfoOutputSchema = z.object({
+  name: z.string(),
+  isPrimary: z.boolean(),
+  alias: z.string(),
+  git: gitIdentityOutputSchema,
+});
+
 const workspaceInfoOutputSchema = {
   workspaceId: z.string(),
   workspaceName: z.string(),
   rootAlias: z.string(),
+  roots: z.array(workspaceRootInfoOutputSchema),
   projectType: z.string(),
   languages: z.array(z.string()),
   frameworks: z.array(z.string()),
@@ -149,6 +157,7 @@ const readFileOutputSchema = {
 };
 
 const searchMatchOutputSchema = z.object({
+  root: z.string().optional(),
   path: z.string(),
   line: z.number().int().nonnegative(),
   text: z.string(),
@@ -313,20 +322,32 @@ export function createMcpServer(ctx: McpContext): McpServer {
       if (denied) return denied;
       try {
         const project = workspace.detectProject();
-        const [git, hardware] = await Promise.all([
-          gitInfo(workspace.root), collectHardwareInfo(workspace.root),
+        const [hardware, rootInfos] = await Promise.all([
+          collectHardwareInfo(workspace.root),
+          Promise.all(
+            workspace.allRoots.map(async (entry) => {
+              const info = await gitInfo(entry.workspace.root);
+              return {
+                name: entry.name,
+                isPrimary: entry.isPrimary,
+                alias: entry.isPrimary ? "workspace:/" : entry.name,
+                git: {
+                  isRepo: info.isRepo,
+                  branch: info.branch,
+                  commit: info.commit,
+                  dirty: info.dirty,
+                },
+              };
+            })
+          ),
         ]);
         return okStructured({
           workspaceId: workspace.id,
           workspaceName: workspace.name,
           rootAlias: "workspace:/",
+          roots: rootInfos,
           ...project,
-          git: {
-            isRepo: git.isRepo,
-            branch: git.branch,
-            commit: git.commit,
-            dirty: git.dirty,
-          },
+          git: rootInfos[0].git,
           hardware,
         });
       } catch (error) {
@@ -344,6 +365,7 @@ export function createMcpServer(ctx: McpContext): McpServer {
         `(node_modules, .git, build output) are omitted. Supports pagination. ${UNTRUSTED_NOTE}`,
       inputSchema: {
         path: z.string().default(".").describe("Workspace-relative path, e.g. 'src'"),
+        root: z.string().optional().describe("Mounted root name from workspace_info.roots (defaults to primary root)"),
         depth: z.number().int().min(1).max(4).default(1).describe("Recursion depth (1-4)"),
         limit: z.number().int().min(1).max(1000).default(200),
         offset: z.number().int().min(0).default(0),
@@ -355,7 +377,7 @@ export function createMcpServer(ctx: McpContext): McpServer {
       const denied = requireScope(extra.authInfo, "workspace.read");
       if (denied) return denied;
       try {
-        return okStructured(await workspace.listDirectory(args.path, args));
+        return okStructured(await workspace.getRoot(args.root).listDirectory(args.path, args));
       } catch (error) {
         return mapError(error);
       }
@@ -373,6 +395,7 @@ export function createMcpServer(ctx: McpContext): McpServer {
         `(.env, keys, credentials) are always denied. ${UNTRUSTED_NOTE}`,
       inputSchema: {
         path: z.string().describe("Workspace-relative file path"),
+        root: z.string().optional().describe("Mounted root name from workspace_info.roots (defaults to primary root)"),
         start_line: z.number().int().min(1).optional().describe("1-based first line to return"),
         end_line: z.number().int().min(1).optional().describe("1-based last line to return"),
       },
@@ -383,7 +406,7 @@ export function createMcpServer(ctx: McpContext): McpServer {
       const denied = requireScope(extra.authInfo, "workspace.read");
       if (denied) return denied;
       try {
-        return okStructured(await workspace.readFile(args.path, { startLine: args.start_line, endLine: args.end_line }));
+        return okStructured(await workspace.getRoot(args.root).readFile(args.path, { startLine: args.start_line, endLine: args.end_line }));
       } catch (error) {
         return mapError(error);
       }
@@ -399,6 +422,7 @@ export function createMcpServer(ctx: McpContext): McpServer {
         `lines with file paths and line numbers. ${UNTRUSTED_NOTE}`,
       inputSchema: {
         query: z.string().min(2).describe("Text to search for (literal by default)"),
+        root: z.string().optional().describe("Mounted root name from workspace_info.roots (defaults to all roots when path is omitted, else primary root)"),
         path: z.string().optional().describe("Restrict search to this workspace-relative path"),
         glob: z.string().optional().describe("Filename glob filter, e.g. '*.ts'"),
         limit: z.number().int().min(1).max(200).default(50),
@@ -422,16 +446,18 @@ export function createMcpServer(ctx: McpContext): McpServer {
     "git_status",
     {
       title: "Git status",
-      description: `Structured git status of the workspace: branch, staged/unstaged/untracked files. ${UNTRUSTED_NOTE}`,
-      inputSchema: {},
+      description: `Structured git status of the workspace (or a selected mounted root): branch, staged/unstaged/untracked files. ${UNTRUSTED_NOTE}`,
+      inputSchema: {
+        root: z.string().optional().describe("Mounted root name from workspace_info.roots (defaults to primary root)"),
+      },
       outputSchema: gitStatusOutputSchema,
       annotations: { readOnlyHint: true },
     },
-    async (_args, extra) => {
+    async (args, extra) => {
       const denied = requireScope(extra.authInfo, "git.read");
       if (denied) return denied;
       try {
-        return okStructured(await gitStatus(workspace));
+        return okStructured(await gitStatus(workspace.getRoot(args.root)));
       } catch (error) {
         return mapError(error);
       }
@@ -447,6 +473,7 @@ export function createMcpServer(ctx: McpContext): McpServer {
         `(working tree vs HEAD). When hasMore is true, call again with offset=nextOffset. ${UNTRUSTED_NOTE}`,
       inputSchema: {
         mode: z.enum(["unstaged", "staged", "head"]).default("unstaged"),
+        root: z.string().optional().describe("Mounted root name from workspace_info.roots (defaults to primary root)"),
         path: z.string().optional().describe("Limit the diff to one workspace-relative path"),
         offset: z.number().int().min(0).default(0).describe("Byte offset for pagination"),
         max_bytes: z.number().int().min(1024).max(262144).default(65536),
@@ -458,13 +485,14 @@ export function createMcpServer(ctx: McpContext): McpServer {
       const denied = requireScope(extra.authInfo, "git.read");
       if (denied) return denied;
       try {
+        const target = workspace.getRoot(args.root);
         let relPath: string | undefined;
         if (args.path) {
-          relPath = workspace.resolve(args.path).rel;
+          relPath = target.resolve(args.path).rel;
         }
         return okStructured(
           await gitDiff(
-            workspace,
+            target,
             { mode: args.mode as DiffMode, offset: args.offset, maxBytes: args.max_bytes },
             relPath
           )
@@ -611,6 +639,7 @@ export function createMcpServer(ctx: McpContext): McpServer {
         "Create or fully replace one UTF-8 text file inside the connected workspace. The path is canonicalized against the workspace boundary and the sensitive-file policy. This is the direct authoring companion for python_execute and does not invoke Codex.",
       inputSchema: {
         path: z.string().min(1).max(2000).describe("Workspace-relative destination path"),
+        root: z.string().optional().describe("Mounted root name from workspace_info.roots (defaults to primary root)"),
         content: z.string().max(2_000_000).describe("Complete UTF-8 file content"),
       },
       outputSchema: pythonWriteFileOutputSchema,
@@ -625,7 +654,7 @@ export function createMcpServer(ctx: McpContext): McpServer {
       const denied = requireScope(extra.authInfo, "execution.write");
       if (denied) return denied;
       try {
-        return okStructured(writeWorkspaceTextFile(workspace, args.path, args.content));
+        return okStructured(writeWorkspaceTextFile(workspace.getRoot(args.root), args.path, args.content));
       } catch (error) {
         return mapError(error);
       }
@@ -641,6 +670,7 @@ export function createMcpServer(ctx: McpContext): McpServer {
       inputSchema: {
         code: z.string().min(1).max(200_000).optional().describe("Inline Python source. Mutually exclusive with path."),
         path: z.string().min(1).max(2000).optional().describe("Workspace-relative .py file. Mutually exclusive with code."),
+        root: z.string().optional().describe("Mounted root name for resolving path (defaults to primary root; all mounted roots are accessible in the sandbox via C2C_WORKSPACE_ROOTS)."),
         args: z.array(z.string().max(2000)).max(50).default([]).describe("Arguments exposed through sys.argv"),
         environment: z
           .string()
@@ -666,6 +696,7 @@ export function createMcpServer(ctx: McpContext): McpServer {
           await executePython(workspace, logger, {
             code: args.code,
             path: args.path,
+            root: args.root,
             args: args.args,
             timeoutSeconds: args.timeout_seconds,
             environment: args.environment,

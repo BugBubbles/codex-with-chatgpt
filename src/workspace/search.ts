@@ -7,6 +7,7 @@ import { NOISE_PATTERNS } from "./ignore.js";
 
 export interface SearchOptions {
   query: string;
+  root?: string;
   path?: string;
   glob?: string;
   limit?: number;
@@ -14,6 +15,7 @@ export interface SearchOptions {
 }
 
 export interface SearchMatch {
+  root?: string;
   path: string;
   line: number;
   text: string;
@@ -203,23 +205,67 @@ function globToRegex(glob: string): RegExp {
   return new RegExp(`(^|/)${escaped}$`, "i");
 }
 
-export async function searchWorkspace(ws: Workspace, opts: SearchOptions): Promise<SearchResult> {
-  if (!opts.query || opts.query.length < 2) {
-    return { matches: [], matchCount: 0, truncated: false, engine: "node" };
-  }
-  const limit = Math.min(200, Math.max(1, Math.floor(opts.limit ?? 50)));
+async function searchSingleRoot(
+  ws: Workspace,
+  opts: SearchOptions,
+  limit: number,
+  rootLabel?: string
+): Promise<SearchResult> {
   const { abs } = ws.resolve(opts.path ?? ".");
   const rel = path.relative(ws.root, abs).split(path.sep).join("/");
   if (rel && (ws.ignoreRules.isHidden(rel) || ws.ignoreRules.isHidden(rel + "/"))) {
     return { matches: [], matchCount: 0, truncated: false, engine: findRipgrep() ? "ripgrep" : "node" };
   }
   const rg = findRipgrep();
+  let result: SearchResult;
   if (rg) {
     try {
-      return await searchWithRipgrep(ws, rg, abs, opts, limit);
+      result = await searchWithRipgrep(ws, rg, abs, opts, limit);
     } catch {
-      // fall through to node engine
+      result = await searchWithNode(ws, abs, opts, limit);
+    }
+  } else {
+    result = await searchWithNode(ws, abs, opts, limit);
+  }
+  if (rootLabel) {
+    result.matches = result.matches.map((match) => ({ ...match, root: rootLabel }));
+  }
+  return result;
+}
+
+export async function searchWorkspace(ws: Workspace, opts: SearchOptions): Promise<SearchResult> {
+  if (!opts.query || opts.query.length < 2) {
+    return { matches: [], matchCount: 0, truncated: false, engine: "node" };
+  }
+  const limit = Math.min(200, Math.max(1, Math.floor(opts.limit ?? 50)));
+  if (opts.root) {
+    return searchSingleRoot(ws.getRoot(opts.root), opts, limit);
+  }
+  // When path is specified without root, keep it scoped to the primary root.
+  if (opts.path || ws.additionalRoots.length === 0) {
+    return searchSingleRoot(ws, opts, limit);
+  }
+  const matches: SearchMatch[] = [];
+  let truncated = false;
+  let engine: "ripgrep" | "node" = "node";
+  for (const entry of ws.allRoots) {
+    const remaining = limit - matches.length;
+    if (remaining <= 0) {
+      truncated = true;
+      break;
+    }
+    const partial = await searchSingleRoot(
+      entry.workspace,
+      opts,
+      remaining,
+      entry.isPrimary ? undefined : entry.name
+    );
+    if (partial.engine === "ripgrep") engine = "ripgrep";
+    matches.push(...partial.matches);
+    if (partial.truncated) {
+      truncated = true;
+      break;
     }
   }
-  return searchWithNode(ws, abs, opts, limit);
+  return { matches, matchCount: matches.length, truncated, engine };
 }

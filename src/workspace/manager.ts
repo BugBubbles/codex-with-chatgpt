@@ -37,9 +37,40 @@ export interface ListDirectoryResult {
   hasMore: boolean;
 }
 
+export interface AdditionalRootConfig {
+  path: string;
+  name?: string;
+}
+
 export interface ProjectConfig {
   name?: string;
   maxIterations?: number;
+  additionalRoots?: AdditionalRootConfig[];
+}
+
+export interface WorkspaceRootEntry {
+  name: string;
+  isPrimary: boolean;
+  workspace: Workspace;
+}
+
+function parseAdditionalRoots(value: unknown): AdditionalRootConfig[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const roots: AdditionalRootConfig[] = [];
+  for (const item of value) {
+    if (typeof item === "string") {
+      const trimmed = item.trim();
+      if (trimmed) roots.push({ path: trimmed });
+    } else if (item && typeof item === "object" && !Array.isArray(item)) {
+      const record = item as Record<string, unknown>;
+      if (typeof record.path === "string" && record.path.trim()) {
+        const entry: AdditionalRootConfig = { path: record.path.trim() };
+        if (typeof record.name === "string" && record.name.trim()) entry.name = record.name.trim();
+        roots.push(entry);
+      }
+    }
+  }
+  return roots;
 }
 
 function parseProjectConfig(value: unknown): ProjectConfig {
@@ -48,7 +79,21 @@ function parseProjectConfig(value: unknown): ProjectConfig {
   const config: ProjectConfig = {};
   if (typeof raw.name === "string") config.name = raw.name;
   if (typeof raw.maxIterations === "number") config.maxIterations = raw.maxIterations;
+  const additionalRoots = parseAdditionalRoots(raw.additionalRoots);
+  if (additionalRoots !== undefined) config.additionalRoots = additionalRoots;
   return config;
+}
+
+function uniqueRootName(preferred: string, used: Set<string>): string {
+  const base = preferred.replace(/[\\/:*?"<>|]+/g, "-").trim() || "root";
+  let candidate = base;
+  let suffix = 2;
+  while (used.has(candidate.toLowerCase())) {
+    candidate = `${base}-${suffix}`;
+    suffix++;
+  }
+  used.add(candidate.toLowerCase());
+  return candidate;
 }
 
 function stringRecord(value: unknown): Record<string, string> {
@@ -65,8 +110,9 @@ export class Workspace {
   readonly name: string;
   readonly ignoreRules: IgnoreRules;
   readonly projectConfig: ProjectConfig;
+  readonly additionalRoots: WorkspaceRootEntry[];
 
-  constructor(rootInput: string) {
+  constructor(rootInput: string, opts: { loadAdditionalRoots?: boolean } = {}) {
     const resolved = path.resolve(rootInput);
     let real: string;
     try {
@@ -82,6 +128,47 @@ export class Workspace {
     this.ignoreRules = new IgnoreRules(real);
     this.projectConfig = parseProjectConfig(readJsonIfExists<unknown>(path.join(real, ".c2c.json")));
     this.name = this.projectConfig.name ?? path.basename(real);
+    this.additionalRoots = opts.loadAdditionalRoots === false
+      ? []
+      : this.loadAdditionalRoots(this.projectConfig.additionalRoots ?? []);
+  }
+
+  private loadAdditionalRoots(configs: AdditionalRootConfig[]): WorkspaceRootEntry[] {
+    if (configs.length === 0) return [];
+    const seenPaths = new Set<string>([normCase(this.root)]);
+    const usedNames = new Set<string>([this.name.toLowerCase(), "workspace"]);
+    const loaded: WorkspaceRootEntry[] = [];
+    for (const cfg of configs) {
+      const candidate = path.isAbsolute(cfg.path) ? cfg.path : path.resolve(this.root, cfg.path);
+      const child = new Workspace(candidate, { loadAdditionalRoots: false });
+      const normalized = normCase(child.root);
+      if (seenPaths.has(normalized)) continue;
+      seenPaths.add(normalized);
+      const name = uniqueRootName(cfg.name ?? path.basename(child.root), usedNames);
+      loaded.push({ name, isPrimary: false, workspace: child });
+    }
+    return loaded;
+  }
+
+  get allRoots(): WorkspaceRootEntry[] {
+    return [{ name: this.name, isPrimary: true, workspace: this }, ...this.additionalRoots];
+  }
+
+  /** Resolve a configured root alias (defaults to the primary workspace root). */
+  getRoot(requested?: string): Workspace {
+    const trimmed = requested?.trim();
+    if (!trimmed || trimmed === "." || trimmed === "workspace" || /^workspace:\/*$/i.test(trimmed)) {
+      return this;
+    }
+    const target = trimmed.replace(/:\/+$/, "").toLowerCase();
+    if (target === this.name.toLowerCase()) return this;
+    const match = this.additionalRoots.find((entry) => entry.name.toLowerCase() === target);
+    if (match) return match.workspace;
+    const known = this.allRoots.map((entry) => entry.name).join(", ");
+    throw new WorkspaceError(
+      "PATH_OUTSIDE_WORKSPACE",
+      `Unknown workspace root '${requested}'. Available roots: ${known}`
+    );
   }
 
   private contains(candidate: string): boolean {
