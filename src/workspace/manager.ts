@@ -83,7 +83,10 @@ export class Workspace {
       throw new WorkspaceError("NOT_A_DIRECTORY", `Workspace root is not a directory: ${rootInput}`);
     }
     this.root = real;
-    this.id = createHash("sha256").update(normCase(real)).digest("hex").slice(0, 12);
+    // this.id = createHash("sha256").update(normCase(real)).digest("hex").slice(0, 12);
+    const machineId = process.env.C2C_MACHINE_ID?.trim();
+    const idSeed = machineId ? `${machineId}:${normCase(real)}` : normCase(real);
+    this.id = createHash("sha256").update(idSeed).digest("hex").slice(0, 12);
     this.ignoreRules = new IgnoreRules(real);
     this.projectConfig = parseProjectConfig(readJsonIfExists<unknown>(path.join(real, ".c2c.json")));
     this.name = this.projectConfig.name ?? path.basename(real);
